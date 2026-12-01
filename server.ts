@@ -473,7 +473,7 @@ export class ByteLRUCache {
   }
 
   set(key: string, entry: CachedResponseEntry): boolean {
-    if (entry.size > this.maxEntryBytes || entry.size > this.maxBytes) {
+    if (this.maxEntries <= 0 || entry.size > this.maxEntryBytes || entry.size > this.maxBytes) {
       return false;
     }
 
@@ -2004,7 +2004,8 @@ export class CiaoCorsServer {
           request.headers.has('x-access-token');
         const requestCacheControl = (request.headers.get('cache-control') || '').toLowerCase();
         const bypassCache = requestCacheControl.includes('no-cache') || requestCacheControl.includes('no-store');
-        const canCheckCache = this.config.enableCache && request.method === 'GET' && !hasAuthHeader && !bypassCache;
+        const canCheckCache = this.config.enableCache && this.config.maxCacheEntries > 0 && request.method === 'GET' &&
+          !hasAuthHeader && !bypassCache;
         const cacheKey = canCheckCache ? await this.generateCacheKey(request, targetUrl, headerCheckBypassed) : '';
         const responseCache = this.responseCache;
         const cachedEntry = canCheckCache ? responseCache.get(cacheKey, request.headers) : undefined;

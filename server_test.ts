@@ -2213,3 +2213,38 @@ Deno.test('Body idle timeout cancels a stalled download and leaves event streams
     stub.restore();
   }
 });
+
+Deno.test('Cache: a zero entry limit stores no response and reserves no streaming buffer', async () => {
+  const cache = new ByteLRUCache(0);
+  assertEquals(cache.set('empty', cacheEntry('value')), false);
+  assertEquals(cache.size, 0);
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  const stub = installNetworkStub(() =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          source = controller;
+          controller.enqueue(new TextEncoder().encode('value'));
+        },
+      }),
+    )
+  );
+  try {
+    await withServer({ REQUIRE_HEADERS: 'false', ENABLE_CACHE: 'true', MAX_CACHE_ENTRIES: '0' }, async (server) => {
+      const get = () => server.handleRequest(new Request('http://localhost/zero-budget.example.net/data'));
+      const first = await get();
+      const reader = first.body!.getReader();
+      await reader.read();
+      const stats = await (await server.handleRequest(new Request('http://localhost/_api/stats'))).json();
+      assertEquals(stats.cache.pendingReservedBytes, 0);
+      source.close();
+      await reader.read();
+      const second = await get();
+      source.close();
+      assertEquals(await second.text(), 'value');
+      assertEquals(stub.calls.length, 2);
+    });
+  } finally {
+    stub.restore();
+  }
+});
