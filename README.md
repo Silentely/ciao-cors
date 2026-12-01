@@ -140,13 +140,14 @@ sudo ./deploy.sh
 | `API_KEY` | *(未设置)* | **管理接口密钥**。保护 `/_api/stats`、`/_api/config` 等运维接口 |
 | `ENABLE_MANAGEMENT_API` | `true` | 是否启用 `/_api/*` 管理接口。设为 `false` 可完全关闭 |
 | `ENABLE_CACHE` | `true` | 是否启用内置 GET 响应缓存 |
-| `MAX_CACHE_BYTES` | `33554432`（低内存 `8388608`） | 缓存总字节上限 |
+| `MAX_CACHE_BYTES` | `33554432`（低内存 `8388608`） | 已入库缓存字节上限；在途写入另有同额共享预算（含拼接预留） |
 | `MAX_CACHE_ENTRIES` | `1000`（低内存 `32`） | 缓存条目数上限 |
 | `CACHE_TTL` | `60000`（低内存 `15000`） | 缓存有效期（毫秒） |
 | `MAX_CACHE_ENTRY_BYTES` | `2097152`（低内存 `262144`） | 单条缓存响应的最大字节数 |
 | `FORWARD_SET_COOKIE` | `false` | 是否把上游 `Set-Cookie` 透传给客户端 |
 | `DROP_HEADERS` | *(未设置)* | 转发上游前额外剥离的请求头（逗号分隔） |
-| `TIMEOUT` | `30000` | 上游请求超时（毫秒） |
+| `TIMEOUT` | `30000` | 每次尝试等待上游响应头的超时（毫秒），含重定向。响应体按流转发，SSE 和下载可持续超过该时间。 |
+| `BODY_IDLE_TIMEOUT` | `0`（关闭） | 普通响应等候上游下一块数据的最长时间（毫秒）。下游背压不计时，SSE、NDJSON 和 multipart 流式响应除外。 |
 | `REQUIRE_HEADERS` | `true` | 是否要求客户端携带 `Origin` 或 `X-Requested-With` 头部 |
 | `REQUIRE_HEADERS_EXEMPT_DOMAINS` | *(未设置)* | **请求头豁免目标域名**（精确匹配，逗号分隔或 JSON 数组），仅跳过上述 `Origin` / `X-Requested-With` 校验 |
 | `REMOVE_ORIGIN_HEADER` | `false` | 转发上游时是否去除 Origin 头（防目标网站防盗链拦截） |
@@ -240,7 +241,7 @@ curl -H "Authorization: Bearer your-secret-key" \
 - **性能统计**：`GET /_api/stats`（查看请求数、耗时与缓存占用）
 - **实时性能**：`GET /_api/performance`（查看每分钟请求数、错误率与热门目标）
 - **运行版本**：`GET /_api/version`
-- **在线重载配置**：`GET /_api/reload-config`（支持 `SIGHUP` 触发）
+- **在线重载配置**：`GET /_api/reload-config`（支持 `SIGHUP` 触发），重新读取进程环境。修改 systemd 的配置文件后需重启服务。
 - **重置统计**：`GET /_api/reset-stats`
 - **清理内存缓存**：`GET /_api/clear-cache`
 - **查看脱敏配置**：`GET /_api/config`

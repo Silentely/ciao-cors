@@ -47,6 +47,7 @@ export interface Config {
   maxUrlLength: number;
   maxBodySize: number;
   timeout: number;
+  bodyIdleTimeout: number;
   requireHeaders: boolean;
   requireHeadersExemptDomains: string[];
   allowCredentials: boolean;
@@ -153,6 +154,7 @@ export function loadConfig(): Config {
       'MAX_BODY_SIZE',
     ),
     timeout: validatePositiveInt(parseInt(Deno.env.get('TIMEOUT') || '30000'), 30000, 'TIMEOUT'),
+    bodyIdleTimeout: validatePositiveInt(parseInt(Deno.env.get('BODY_IDLE_TIMEOUT') || '0'), 0, 'BODY_IDLE_TIMEOUT'),
     requireHeaders: Deno.env.get('REQUIRE_HEADERS') !== 'false',
     requireHeadersExemptDomains: [],
     allowCredentials: Deno.env.get('ALLOW_CREDENTIALS') === 'true',
@@ -553,6 +555,11 @@ class ConcurrencyLimiter {
   private totalLimit: number;
 
   constructor(perIpLimit: number, totalLimit: number) {
+    this.perIpLimit = perIpLimit;
+    this.totalLimit = totalLimit;
+  }
+
+  setLimits(perIpLimit: number, totalLimit: number): void {
     this.perIpLimit = perIpLimit;
     this.totalLimit = totalLimit;
   }
@@ -1315,7 +1322,7 @@ async function performProxy(
   body: Uint8Array | undefined,
   headerCheckBypassed = false,
 ): Promise<Response> {
-  const headers = buildProxyHeaders(request.headers, config);
+  const originalHeaders = buildProxyHeaders(request.headers, config);
 
   const maxRetries = 2;
   const retryDelay = [100, 300];
@@ -1384,6 +1391,7 @@ async function performProxy(
   const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const headers = new Headers(originalHeaders);
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), config.timeout);
 
@@ -1513,7 +1521,15 @@ class StatsCollector {
       startTime: Date.now(),
     };
 
-    if (this.enabled) {
+    this.setEnabled(enabled);
+  }
+
+  setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+    if (!enabled && this.hourlyTimer !== null) {
+      clearInterval(this.hourlyTimer);
+      this.hourlyTimer = null;
+    } else if (enabled && this.hourlyTimer === null) {
       this.hourlyTimer = setInterval(() => {
         if (!this.isDestroyed) {
           this.recordHourlyStat();
@@ -1664,7 +1680,14 @@ class Logger {
     }
   }
 
-  logRequest(request: Request, response: Response, proxyUrl?: string, responseTime?: number, clientIP?: string): void {
+  logRequest(
+    request: Request,
+    response: Response,
+    proxyUrl?: string,
+    responseTime?: number,
+    clientIP?: string,
+    outcome?: string,
+  ): void {
     if (!this.enableConsole && !this.webhookUrl) return;
 
     const sanitizedUrl = this.sanitizeUrl(request.url);
@@ -1678,13 +1701,16 @@ class Logger {
       proxyUrl: sanitizedProxyUrl,
       statusCode: response.status,
       responseTime,
+      outcome,
       userAgent: sanitizedUserAgent,
       ip: clientIP || 'unknown',
     };
 
     if (this.enableConsole) {
       console.log(
-        `[${logData.timestamp}] ${logData.method} ${logData.url} -> ${logData.proxyUrl} (${logData.statusCode}) ${logData.responseTime}ms`,
+        `[${logData.timestamp}] ${logData.method} ${logData.url} -> ${logData.proxyUrl} (${logData.statusCode}) ${logData.responseTime}ms ${
+          outcome ?? ''
+        }`,
       );
     }
 
@@ -1798,6 +1824,7 @@ export class CiaoCorsServer {
   private statsCollector: StatsCollector;
   private logger: Logger;
   private responseCache: ByteLRUCache;
+  private pendingCacheBytes = 0;
   private cacheCleanupTimer: number | null = null;
   private isDestroyed: boolean = false;
 
@@ -1979,7 +2006,8 @@ export class CiaoCorsServer {
         const bypassCache = requestCacheControl.includes('no-cache') || requestCacheControl.includes('no-store');
         const canCheckCache = this.config.enableCache && request.method === 'GET' && !hasAuthHeader && !bypassCache;
         const cacheKey = canCheckCache ? await this.generateCacheKey(request, targetUrl, headerCheckBypassed) : '';
-        const cachedEntry = canCheckCache ? this.responseCache.get(cacheKey, request.headers) : undefined;
+        const responseCache = this.responseCache;
+        const cachedEntry = canCheckCache ? responseCache.get(cacheKey, request.headers) : undefined;
 
         if (cachedEntry && (Date.now() - cachedEntry.timestamp < this.config.cacheTtl)) {
           // 缓存命中：立即释放并发租赁，构造响应返回
@@ -2056,17 +2084,11 @@ export class CiaoCorsServer {
           return response;
         }
 
-        // 如果需要缓存：使用带容量硬上限的 Tap Stream 进行旁路收集，不阻塞也不缓冲超大响应
-        let finalStream: ReadableStream<Uint8Array>;
-
+        const maxEntryBytes = this.config.maxCacheEntryBytes;
+        const varyRecord: Record<string, string | null> = {};
+        const rawHeaders: [string, string][] = [];
         if (shouldCache) {
-          const maxEntryBytes = this.config.maxCacheEntryBytes;
-          let bufferedBytes = 0;
-          let cacheable = true;
-          const chunks: Uint8Array[] = [];
-
           // 记录 Vary 头要求的字段
-          const varyRecord: Record<string, string | null> = {};
           const varyHeader = proxyResponse.headers.get('vary');
           if (varyHeader) {
             for (const v of varyHeader.split(',')) {
@@ -2077,115 +2099,113 @@ export class CiaoCorsServer {
             }
           }
 
-          // 提取上游响应头（过滤 hop-by-hop）
-          const rawHeaders: [string, string][] = [];
+          // 命中缓存时按当前请求重建 CORS 响应头。
           for (const [k, v] of proxyResponse.headers.entries()) {
             const lk = k.toLowerCase();
             if (!lk.startsWith('access-control-')) {
               rawHeaders.push([k, v]);
             }
           }
-
-          const reader = proxyResponse.body.getReader();
-          const responseCache = this.responseCache;
-
-          finalStream = new ReadableStream<Uint8Array>({
-            async pull(controller) {
-              try {
-                const { done, value } = await reader.read();
-                if (done) {
-                  controller.close();
-                  releaseLease();
-
-                  if (cacheable && chunks.length > 0) {
-                    const fullBody = new Uint8Array(bufferedBytes);
-                    let offset = 0;
-                    for (const c of chunks) {
-                      fullBody.set(c, offset);
-                      offset += c.byteLength;
-                    }
-
-                    responseCache.set(cacheKey, {
-                      status: proxyResponse.status,
-                      statusText: proxyResponse.statusText,
-                      headers: rawHeaders,
-                      body: fullBody,
-                      timestamp: Date.now(),
-                      size: fullBody.byteLength + 512,
-                      vary: varyRecord,
-                    });
-                  }
-                  return;
-                }
-
-                if (value) {
-                  controller.enqueue(value);
-                  if (cacheable) {
-                    bufferedBytes += value.byteLength;
-                    if (bufferedBytes > maxEntryBytes) {
-                      cacheable = false;
-                      chunks.length = 0; // 超过单条缓存上限，立即释放已缓冲切片
-                    } else {
-                      chunks.push(value);
-                    }
-                  }
-                }
-              } catch (err) {
-                controller.error(err);
-                releaseLease();
-              }
-            },
-            cancel(reason) {
-              releaseLease();
-              return reader.cancel(reason);
-            },
-          });
-        } else {
-          // 普通流式响应（如 SSE 或大文件）：绑定 lease 生命周期，在真正传输完毕或断开时再释放槽位
-          const reader = proxyResponse.body.getReader();
-
-          finalStream = new ReadableStream<Uint8Array>({
-            async pull(controller) {
-              try {
-                const { done, value } = await reader.read();
-                if (done) {
-                  controller.close();
-                  releaseLease();
-                  return;
-                }
-                if (value) {
-                  controller.enqueue(value);
-                }
-              } catch (err) {
-                controller.error(err);
-                releaseLease();
-              }
-            },
-            cancel(reason) {
-              releaseLease();
-              return reader.cancel(reason);
-            },
-          });
         }
 
-        const response = new Response(finalStream, {
+        const chunks: Uint8Array[] = [];
+        let bufferedBytes = 0;
+        let cacheable = shouldCache;
+        let finished = false;
+        const discardBuffer = () => {
+          this.pendingCacheBytes -= bufferedBytes * 2;
+          bufferedBytes = 0;
+          chunks.length = 0;
+        };
+        const finish = (outcome: 'complete' | 'cancelled' | 'error') => {
+          if (finished) return;
+          finished = true;
+          discardBuffer();
+          releaseLease();
+          const elapsed = Date.now() - startTime;
+          if (this.config.enableStats) {
+            this.statsCollector.recordRequest(
+              clientIP,
+              new URL(targetUrl).hostname,
+              proxyResponse.status,
+              elapsed,
+              success && outcome === 'complete',
+            );
+          }
+          this.logger.logRequest(request, proxyResponse, targetUrl, elapsed, clientIP, outcome);
+        };
+        const reader = proxyResponse.body.getReader();
+        const idleTimeout = isStreaming ? 0 : this.config.bodyIdleTimeout;
+        const finalStream = new ReadableStream<Uint8Array>({
+          pull: async (controller) => {
+            // Only time an outstanding upstream read. Downstream backpressure is not upstream inactivity.
+            const timer = idleTimeout > 0
+              ? setTimeout(() => {
+                if (finished) return;
+                const error = new Error('Upstream response body idle timeout');
+                controller.error(error);
+                finish('error');
+                reader.cancel(error).catch(() => {});
+              }, idleTimeout)
+              : undefined;
+            try {
+              const { done, value } = await reader.read();
+              if (finished) return;
+              if (done) {
+                if (cacheable && bufferedBytes && responseCache === this.responseCache) {
+                  const fullBody = new Uint8Array(bufferedBytes);
+                  let offset = 0;
+                  for (const chunk of chunks) {
+                    fullBody.set(chunk, offset);
+                    offset += chunk.byteLength;
+                  }
+                  responseCache.set(cacheKey, {
+                    status: proxyResponse.status,
+                    statusText: proxyResponse.statusText,
+                    headers: rawHeaders,
+                    body: fullBody,
+                    timestamp: Date.now(),
+                    size: fullBody.byteLength + 512,
+                    vary: varyRecord,
+                  });
+                }
+                controller.close();
+                finish('complete');
+                return;
+              }
+              controller.enqueue(value);
+              if (cacheable) {
+                // Reserve space for both retained chunks and their eventual contiguous copy.
+                const reservation = value.byteLength * 2;
+                if (
+                  bufferedBytes + value.byteLength > maxEntryBytes ||
+                  this.pendingCacheBytes + reservation > this.config.maxCacheBytes
+                ) {
+                  cacheable = false;
+                  discardBuffer();
+                } else if (value.byteLength) {
+                  this.pendingCacheBytes += reservation;
+                  bufferedBytes += value.byteLength;
+                  chunks.push(value);
+                }
+              }
+            } catch (error) {
+              controller.error(error);
+              finish('error');
+            } finally {
+              if (timer !== undefined) clearTimeout(timer);
+            }
+          },
+          cancel: (reason) => {
+            finish('cancelled');
+            return reader.cancel(reason);
+          },
+        });
+        return new Response(finalStream, {
           status: proxyResponse.status,
           statusText: proxyResponse.statusText,
           headers: corsHeaders,
         });
-
-        if (this.config.enableStats) {
-          this.statsCollector.recordRequest(
-            clientIP,
-            new URL(targetUrl).hostname,
-            response.status,
-            Date.now() - startTime,
-            success,
-          );
-        }
-        this.logger.logRequest(request, response, targetUrl, Date.now() - startTime, clientIP);
-
-        return response;
       } catch (innerError) {
         releaseLease();
         if (innerError instanceof PayloadTooLargeError) {
@@ -2288,6 +2308,7 @@ export class CiaoCorsServer {
                 cache: {
                   entries: this.responseCache.size,
                   bytes: this.responseCache.totalBytes,
+                  pendingReservedBytes: this.pendingCacheBytes,
                   maxBytes: this.config.maxCacheBytes,
                   maxEntries: this.config.maxCacheEntries,
                 },
@@ -2584,16 +2605,19 @@ export class CiaoCorsServer {
     const newConfig = loadConfig();
 
     this.logger.cleanup();
-    this.rateLimiter.destroy();
+    if (newConfig.rateLimitWindow !== this.config.rateLimitWindow || newConfig.rateLimit !== this.config.rateLimit) {
+      this.rateLimiter.destroy();
+      this.rateLimiter = new RateLimiter(newConfig.rateLimitWindow, newConfig.rateLimit);
+    }
     if (this.cacheCleanupTimer !== null) {
       clearInterval(this.cacheCleanupTimer);
       this.cacheCleanupTimer = null;
     }
 
+    this.statsCollector.setEnabled(newConfig.enableStats);
     this.config = newConfig;
 
-    this.rateLimiter = new RateLimiter(newConfig.rateLimitWindow, newConfig.rateLimit);
-    this.concurrencyLimiter = new ConcurrencyLimiter(newConfig.concurrentLimit, newConfig.totalConcurrentLimit);
+    this.concurrencyLimiter.setLimits(newConfig.concurrentLimit, newConfig.totalConcurrentLimit);
     this.logger = new Logger(newConfig.enableLogging, newConfig.logWebhook);
     this.responseCache = new ByteLRUCache(
       newConfig.maxCacheEntries,
@@ -2741,6 +2765,10 @@ export default {
       deployServer = new CiaoCorsServer();
     }
     return deployServer.handleRequest(request, info?.remoteAddr);
+  },
+  cleanup(): void {
+    deployServer?.cleanup();
+    deployServer = null;
   },
 };
 

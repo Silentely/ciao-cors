@@ -66,6 +66,27 @@ jobs:
       - name: Run Unit & Integration Tests
         run: deno task test
 
+      - name: Test the Dockerfile runtime
+        run: |
+          docker build -t ciao-cors:verify .
+          docker run --rm --entrypoint deno \
+            -v "$PWD/server_test.ts:/app/server_test.ts:ro" ciao-cors:verify task test
+
+      - name: Smoke test the release entrypoint
+        run: |
+          container=$(docker run -d ciao-cors:verify)
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          for attempt in {1..20}; do
+            if docker exec "$container" deno eval "if (!(await fetch('http://127.0.0.1:3000/health')).ok) Deno.exit(1)"; then
+              docker stop "$container" >/dev/null
+              test "$(docker inspect -f '{{.State.ExitCode}}' "$container")" = 0
+              exit
+            fi
+            sleep 1
+          done
+          docker logs "$container"
+          exit 1
+
   build-and-publish:
     name: Build & Publish GHCR Images
     runs-on: ubuntu-latest

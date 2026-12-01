@@ -1295,7 +1295,6 @@ Environment=DENO_INSTALL=/usr/local/deno
 Environment=PATH=/usr/local/deno/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=-$CONFIG_FILE
 ExecStart=$deno_path run --allow-net --allow-env --no-prompt server.ts
-ExecReload=/bin/bash -c 'PORT=\$(grep "^PORT=" $CONFIG_FILE | cut -d"=" -f2); API_KEY=\$(grep "^API_KEY=" $CONFIG_FILE | cut -d"=" -f2); curl -s "http://localhost:\$PORT/_api/reload-config?key=\$API_KEY" || /bin/kill -HUP \$MAINPID'
 Restart=always
 RestartSec=10
 TimeoutStartSec=30
@@ -1429,17 +1428,19 @@ start_service() {
 
         while [[ $wait_count -lt $max_wait ]]; do
             if systemctl is-active --quiet "$SERVICE_NAME"; then
-                print_status "success" "服务启动成功"
+                print_status "info" "服务进程已启动，等待健康检查"
 
                 # 额外等待2秒确保服务完全启动
                 sleep 2
 
                 # 验证服务是否正常响应
                 if [[ -n "$port" ]]; then
-                    if curl -s --connect-timeout 5 "http://localhost:$port/health" &> /dev/null; then
+                    if curl -fsS --max-time 3 "http://localhost:$port/health" &> /dev/null; then
                         print_status "success" "服务健康检查通过"
                     else
-                        print_status "warning" "服务已启动但健康检查失败"
+                        wait_count=$((wait_count + 3))
+                        sleep 1
+                        continue
                     fi
                 fi
 
@@ -1768,54 +1769,8 @@ modify_api_key() {
         print_status "success" "API密钥已删除"
     fi
     
-    # 尝试热重载配置
+    # systemd 在启动进程时读取 EnvironmentFile。
     if systemctl is-active --quiet "$SERVICE_NAME"; then
-        local port=$(grep "^PORT=" "$CONFIG_FILE" | cut -d'=' -f2 2>/dev/null)
-        local api_key=$(grep "^API_KEY=" "$CONFIG_FILE" | cut -d'=' -f2 2>/dev/null)
-
-        if [[ -n "$port" ]] && [[ -n "$api_key" ]]; then
-            print_status "info" "尝试热重载配置..."
-            # 增加更严格的超时和错误处理
-            local reload_response=""
-            local curl_exit_code=1
-
-            # 使用timeout确保不会无限等待
-            if reload_response=$(timeout 15 curl -s --connect-timeout 5 --max-time 10 --retry 1 \
-                "http://localhost:$port/_api/reload-config?key=$api_key" 2>/dev/null); then
-                curl_exit_code=0
-            else
-                curl_exit_code=$?
-            fi
-
-            if [[ $curl_exit_code -eq 0 ]] && [[ -n "$reload_response" ]] && echo "$reload_response" | grep -q '"success":true'; then
-                print_status "success" "配置已热重载，无需重启服务"
-                # 显示重载后的配置摘要
-                if command -v jq &> /dev/null; then
-                    echo "重载配置摘要:"
-                    echo "$reload_response" | jq -r '.config | to_entries[] | "  \(.key): \(.value)"' 2>/dev/null || true
-                fi
-                return 0
-            else
-                if [[ $curl_exit_code -eq 124 ]]; then
-                    print_status "warning" "热重载失败: 请求超时"
-                elif [[ $curl_exit_code -ne 0 ]]; then
-                    print_status "warning" "热重载失败: 无法连接到服务 (exit code: $curl_exit_code)"
-                elif [[ -z "$reload_response" ]]; then
-                    print_status "warning" "热重载失败: 服务无响应"
-                else
-                    local error_msg=$(echo "$reload_response" | grep -o '"message":"[^"]*"' | cut -d'"' -f4 2>/dev/null || echo "未知错误")
-                    print_status "warning" "热重载失败: $error_msg"
-                fi
-                print_status "info" "将尝试重启服务以应用配置"
-            fi
-        else
-            if [[ -z "$port" ]]; then
-                print_status "warning" "无法获取端口信息，跳过热重载"
-            elif [[ -z "$api_key" ]]; then
-                print_status "warning" "未设置API密钥，跳过热重载"
-            fi
-        fi
-
         read -p "是否立即重启服务以应用更改? (Y/n): " restart_now
         if [[ ! "$restart_now" =~ ^[Nn]$ ]]; then
             restart_service

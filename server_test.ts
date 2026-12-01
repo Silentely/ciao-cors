@@ -840,11 +840,15 @@ Deno.test('CORS Headers: merges Vary header with Origin', async () => {
 });
 
 Deno.test('Deno Deploy compatibility default.fetch', async () => {
-  const req = new Request('http://localhost:3000/health');
-  const res = await defaultExport.fetch(req);
-  assertEquals(res.status, 200);
-  const data = await res.json();
-  assertEquals(data.status, 'healthy');
+  try {
+    const req = new Request('http://localhost:3000/health');
+    const res = await defaultExport.fetch(req);
+    assertEquals(res.status, 200);
+    const data = await res.json();
+    assertEquals(data.status, 'healthy');
+  } finally {
+    defaultExport.cleanup();
+  }
 });
 
 Deno.test('Path mode returns 400 for malformed target', async () => {
@@ -2086,5 +2090,126 @@ Deno.test('Startup: server.ts remains a valid self-starting entrypoint', async (
     await health.body?.cancel();
   } finally {
     assertEquals(await proc.stop(), 0);
+  }
+});
+
+Deno.test('Reload preserves the lease of an unfinished response', async () => {
+  const stub = installNetworkStub();
+  try {
+    await withServer({ REQUIRE_HEADERS: 'false', TOTAL_CONCURRENT_LIMIT: '1' }, async (server) => {
+      const request = () => new Request('http://localhost/reload-limit.example.org/data');
+      const first = await server.handleRequest(request());
+      server.reloadConfig();
+      const second = await server.handleRequest(request());
+      await second.body?.cancel();
+      assertEquals(second.status, 503);
+      await first.body?.cancel();
+      const third = await server.handleRequest(request());
+      assertEquals(third.status, 200);
+      await third.text();
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test('Retry restores the original content headers after a 303', async () => {
+  const seen: (string | null)[] = [];
+  let redirects = 0;
+  const stub = installNetworkStub((url, init) => {
+    seen.push(new Headers(init?.headers).get('content-type'));
+    if (url.endsWith('/start')) return new Response(null, { status: 303, headers: { location: '/end' } });
+    return new Response(null, { status: ++redirects === 1 ? 503 : 204 });
+  });
+  try {
+    await withServer({ REQUIRE_HEADERS: 'false' }, async (server) => {
+      const res = await server.handleRequest(
+        new Request('http://localhost/retry-state.example.org/start', {
+          method: 'PUT',
+          body: '{}',
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      assertEquals(res.status, 204);
+      assertEquals(seen, ['application/json', null, 'application/json', null]);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test('In-flight cache budget is shared and released after cancellation or upstream failure', async () => {
+  const upstream: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const stub = installNetworkStub(() =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          upstream.push(controller);
+          controller.enqueue(new Uint8Array(700));
+        },
+      }),
+    )
+  );
+  try {
+    await withServer({ REQUIRE_HEADERS: 'false', ENABLE_CACHE: 'true', MAX_CACHE_BYTES: '2000' }, async (server) => {
+      const stats = async () => (await server.handleRequest(new Request('http://localhost/_api/stats'))).json();
+      const get = (id: number) => server.handleRequest(new Request('http://localhost/budget.example.org/' + id));
+      const first = await get(1);
+      const second = await get(2);
+      const reader = second.body!.getReader();
+      assertEquals((await reader.read()).value?.byteLength, 700);
+      assertEquals((await stats()).cache.pendingReservedBytes, 1400);
+      await first.body!.cancel();
+      upstream[1].error(new Error('stream ended early'));
+      await assertRejects(() => reader.read(), Error, 'stream ended early');
+      const result = await stats();
+      assertEquals(result.cache.pendingReservedBytes, 0);
+      assertEquals(result.cache.entries, 0);
+      assertEquals(result.concurrency.totalCount, 0);
+      assertEquals(result.stats.failedRequests, 2);
+      const third = await get(3);
+      upstream[2].close();
+      assertEquals((await third.bytes()).length, 700);
+      assertEquals((await stats()).cache.entries, 1);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test('Body idle timeout cancels a stalled download and leaves event streams open', async () => {
+  const sources: ReadableStreamDefaultController<Uint8Array>[] = [];
+  let cancelled = 0;
+  const stub = installNetworkStub((url) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          sources.push(controller);
+        },
+        cancel() {
+          cancelled++;
+        },
+      }),
+      { headers: { 'content-type': url.endsWith('/events') ? 'text/event-stream' : 'application/octet-stream' } },
+    )
+  );
+  try {
+    await withServer(
+      { REQUIRE_HEADERS: 'false', BODY_IDLE_TIMEOUT: '15', TOTAL_CONCURRENT_LIMIT: '1' },
+      async (server) => {
+        const get = (path: string) => server.handleRequest(new Request('http://localhost/idle.example.org/' + path));
+        const download = await get('download');
+        await assertRejects(() => download.text(), Error, 'idle timeout');
+        assertEquals(cancelled, 1);
+        const events = await get('events');
+        assertEquals(events.status, 200);
+        await new Promise((resolve) => setTimeout(resolve, 35));
+        sources[1].enqueue(new TextEncoder().encode('data: ready\n\n'));
+        sources[1].close();
+        assertEquals(await events.text(), 'data: ready\n\n');
+      },
+    );
+  } finally {
+    stub.restore();
   }
 });
