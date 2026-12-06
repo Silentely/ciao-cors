@@ -102,7 +102,7 @@ docker compose up -d
 ### 方案 B：云容器 / Serverless 部署
 
 直接使用公开 GHCR 镜像部署到任意支持容器的云平台：
-- **镜像地址 (Image)**：`ghcr.io/silentely/ciao-cors:latest`（多架构）。也可使用 `amd64`（main 分支的 amd64 专用标签）、`sha-<短提交号>` 与 `sha-<短提交号>-amd64` 追踪具体构建；打 Git Tag 后会额外发布 SemVer 版本标签（如 `1.3.2`、`1.3`、`1`，以及对应的 `1.3.2-amd64`）。
+- **镜像地址 (Image)**：`ghcr.io/silentely/ciao-cors:latest`（多架构）。也可使用 `amd64`（main 分支的 amd64 专用标签）、`sha-<短提交号>` 与 `sha-<短提交号>-amd64` 追踪具体构建；打 Git Tag 后会额外发布 SemVer 版本标签（如 `2.0.0`、`2.0`、`2`，以及对应的 `2.0.0-amd64`）。
 - **端口 (Port)**：`3000`
 - **健康检查 (Health Check)**：`/health`
 - **环境变量 (可选)**：低配容器推荐设置 `RESOURCE_PROFILE=low-memory`
@@ -114,7 +114,7 @@ docker compose up -d
 
 1. Fork 本项目到您的 GitHub 账号。
 2. 登录 [Deno Deploy 控制台](https://dash.deno.com)，创建新项目。
-3. 关联您的 GitHub 仓库，入口文件选择 `server.ts`。
+3. 关联您的 GitHub 仓库，入口文件选择 `src/deploy.ts`。已有项目请同步更新入口。
 4. 在项目设置中按需添加环境变量（如 `PROXY_API_KEY`、`RESOURCE_PROFILE` 等），保存后几秒内自动上线全球 CDN！
 
 ---
@@ -139,6 +139,7 @@ sudo ./deploy.sh
 | `PROXY_API_KEY` | *(未设置)* | **代理使用密钥**。配置后客户端必须携带此密钥才允许代理 |
 | `API_KEY` | *(未设置)* | **管理接口密钥**。保护 `/_api/stats`、`/_api/config` 等运维接口 |
 | `ENABLE_MANAGEMENT_API` | `true` | 是否启用 `/_api/*` 管理接口。设为 `false` 可完全关闭 |
+| `MAX_BODY_SIZE` | `10485760`（低内存 `1048576`） | 请求体大小上限，单位为字节 |
 | `ENABLE_CACHE` | `true` | 是否启用内置 GET 响应缓存 |
 | `MAX_CACHE_BYTES` | `33554432`（低内存 `8388608`） | 已入库缓存字节上限；在途写入另有同额共享预算（含拼接预留） |
 | `MAX_CACHE_ENTRIES` | `1000`（低内存 `32`） | 缓存条目数上限 |
@@ -217,7 +218,9 @@ ALLOW_CREDENTIALS=true
 ## 🧭 启动入口说明
 
 - **Docker / Docker Compose / 本地开发**：入口为 `main.ts`（`deno task start` 同样使用它），由它调用 `server.ts` 导出的 `startServer()`。
-- **Deno Deploy 与原生启动**：继续使用 `server.ts` 作为入口（内部导入 `src/` 模块）。它保留默认 `{ fetch }` 导出用于托管运行时，同时保留 `import.meta.main` 自启动逻辑。直接运行 `server.ts` 时，Deno 可能打印 `did you mean to run "deno serve"?` 的提示信息；该提示不影响运行，如需无提示启动请改用 `main.ts`。
+- **本地开发与校验**：使用 Deno 2.9.6，与 Docker 和 CI 一致。
+- **Deno Deploy**：入口为 `src/deploy.ts`，由托管运行时统一监听 HTTP 端口。本地可用 `deno serve --allow-net --allow-env src/deploy.ts` 验证。
+- **原生启动与 systemd**：`server.ts` 仍支持通过 `deno run` 直接启动。若 Deno 提示使用 `deno serve`，原生启动可改用 `main.ts` 避免该提示。
 
 ---
 
@@ -249,7 +252,9 @@ curl -H "Authorization: Bearer your-secret-key" \
 > 📌 **升级与兼容性提示**：
 > - 管理写接口 `/_api/reload-config`、`/_api/reset-stats`、`/_api/clear-cache` 已强制要求使用 `POST`（`GET` 将返回 `405 Method Not Allowed`），请同步更新外部监控或自动化脚本。
 > - 代理错误状态码已按语义规范化：重定向被安全策略拦截返回 `403`，上游连接失败或重定向过多返回 `502`，上游超时返回 `504`。
-> - 代码已模块化拆分为 `server.ts` + `src/`；Docker 镜像、Deno Deploy 与新版 `deploy.sh`（自动拉取仓库归档同步 `src/`）均已适配。
+> - 从 1.x 升级的原生或 systemd 安装需同时更新 `server.ts` 和 `src/`。使用新版 `deploy.sh` 菜单更新时，脚本会验证完整源码，并在替换或启动失败时尝试恢复本次升级前的源码。
+> - 代理在转发前按 `MAX_BODY_SIZE` 校验并缓冲整个请求体，超限返回 `413`。保留原方法的重定向会重放已经校验的请求体。
+> - 已配置的 `ALLOWED_DOMAINS` 如果在规范化后没有可用条目，启动或重载会报告配置错误。
 
 ---
 

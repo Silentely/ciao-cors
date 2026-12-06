@@ -54,6 +54,7 @@ export class StatsCollector {
           this.recordHourlyStat();
         }
       }, 3600000) as unknown as number;
+      Deno.unrefTimer(this.hourlyTimer);
     }
   }
 

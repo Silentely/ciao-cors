@@ -2003,6 +2003,7 @@ Deno.test('Non-streaming JSON response keeps status, body and content type', asy
 async function spawnServerProcess(
   entrypoint: string,
   env: Record<string, string>,
+  command: 'run' | 'serve' = 'run',
 ): Promise<{
   child: Deno.ChildProcess;
   port: number;
@@ -2013,8 +2014,9 @@ async function spawnServerProcess(
   const port = 20000 + Math.floor(Math.random() * 20000);
   // 通过 PATH 调用 deno，而不是 Deno.execPath()：run 权限按命令名匹配 `--allow-run=deno`，
   // 绝对路径在部分 Deno 版本需要额外授权到该路径，换机器或换安装位置就会 NotCapable。
+  const listenerArgs = command === 'serve' ? ['--host', '127.0.0.1', '--port', String(port)] : [];
   const child = new Deno.Command('deno', {
-    args: ['run', '--allow-net', '--allow-env', '--allow-read', '--no-prompt', entrypoint],
+    args: [command, '--allow-net', '--allow-env', '--allow-read', '--no-prompt', ...listenerArgs, entrypoint],
     cwd: new URL('.', import.meta.url).pathname,
     env: { ...env, PORT: String(port), HOST: '127.0.0.1' },
     stdin: 'null',
@@ -2043,9 +2045,20 @@ async function spawnServerProcess(
     } catch {
       // 已退出
     }
-    const status = await child.status;
-    await Promise.all([stderrReader.catch(() => {}), stdoutDrain.catch(() => {})]);
-    return status.code;
+    const deadline = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // 已退出
+      }
+    }, 3000);
+    try {
+      const status = await child.status;
+      await Promise.all([stderrReader.catch(() => {}), stdoutDrain.catch(() => {})]);
+      return status.code;
+    } finally {
+      clearTimeout(deadline);
+    }
   };
 
   for (let i = 0; i < 200; i++) {
@@ -2101,6 +2114,25 @@ Deno.test('Startup: server.ts remains a valid self-starting entrypoint', async (
   } finally {
     assertEquals(await proc.stop(), 0);
   }
+});
+
+Deno.test('Startup: Deno Deploy entry uses only the managed HTTP listener', async () => {
+  const proc = await spawnServerProcess('src/deploy.ts', {
+    ENABLE_LOGGING: 'false',
+    ENABLE_CACHE: 'true',
+    ENABLE_STATS: 'true',
+    LOG_WEBHOOK: 'http://127.0.0.1:1',
+  }, 'serve');
+  try {
+    const health = await fetch(`http://127.0.0.1:${proc.port}/health`);
+    assertEquals(health.status, 200);
+    assertEquals((await health.json()).healthy, true);
+  } finally {
+    assertEquals(await proc.stop(), 0, 'The managed server must exit after SIGTERM');
+  }
+
+  const output = proc.stdout() + proc.stderr();
+  assertEquals(output.includes('CIAO-CORS Server'), false);
 });
 
 Deno.test('Reload preserves the lease of an unfinished response', async () => {
@@ -2309,19 +2341,25 @@ Deno.test('P0: IPv6 CIDR matching works for TRUSTED_PROXIES and BLOCKED_IPS', as
   });
 });
 
-Deno.test('P0: Management API mutation endpoints require POST', async () => {
-  await withServer({ ENABLE_LOGGING: 'false', ENABLE_STATS: 'true' }, async (server) => {
-    for (const path of ['reset-stats', 'clear-cache', 'reload-config']) {
-      const getRes = await server.handleRequest(new Request(`http://localhost:3000/_api/${path}`));
-      assertEquals(getRes.status, 405, `GET /_api/${path} must return 405`);
-      assertEquals(getRes.headers.get('allow'), 'POST');
+Deno.test('Management API mutations require authentication and POST', async () => {
+  const headers = { Authorization: 'Bearer management-test-key' };
+  await withServer(
+    { API_KEY: 'management-test-key', ENABLE_LOGGING: 'false', ENABLE_STATS: 'true' },
+    async (server) => {
+      for (const path of ['reset-stats', 'clear-cache', 'reload-config']) {
+        const url = `http://localhost:3000/_api/${path}`;
+        assertEquals((await server.handleRequest(new Request(url, { method: 'POST' }))).status, 401);
+        const getRes = await server.handleRequest(new Request(url, { headers }));
+        assertEquals(getRes.status, 405, `GET /_api/${path} must return 405`);
+        assertEquals(getRes.headers.get('allow'), 'POST');
 
-      const postRes = await server.handleRequest(
-        new Request(`http://localhost:3000/_api/${path}`, { method: 'POST' }),
-      );
-      assertEquals(postRes.status, 200, `POST /_api/${path} must succeed`);
-    }
-  });
+        const postRes = await server.handleRequest(
+          new Request(url, { method: 'POST', headers }),
+        );
+        assertEquals(postRes.status, 200, `POST /_api/${path} must succeed`);
+      }
+    },
+  );
 });
 
 Deno.test('P0: Typed proxy errors map to accurate HTTP status codes (504 timeout, 502 too many redirects)', async () => {
@@ -2491,70 +2529,42 @@ Deno.test('P2: pre-flight validation blocks forbidden domains before DNS lookup 
   }
 });
 
-Deno.test('P2: large non-idempotent POST streams body without full buffering and rejects overflow with 413', async () => {
-  let seenReadableStream = false;
-  const baseConfig = {
-    ...loadConfig(),
-    requireHeaders: false,
-    enableLogging: false,
-    enableCache: false,
-    maxBodySize: 100 * 1024, // 100 KiB
-  };
-
-  const server = new CiaoCorsServer(baseConfig, {
-    dnsResolver: () => Promise.resolve(['93.184.216.34']),
-    fetcher: async (_input, init) => {
-      if (init?.body instanceof ReadableStream) {
-        seenReadableStream = true;
-        const reader = init.body.getReader();
-        let bytes = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          bytes += value.byteLength;
-        }
-        return new Response(String(bytes), { status: 200 });
-      }
-      return new Response('buffered', { status: 200 });
+Deno.test('Chunked POST accepts the exact limit and rejects overflow before contacting upstream', async () => {
+  const chunkSize = 8 * 1024;
+  const bodyLimit = 12 * chunkSize;
+  const sent: number[] = [];
+  const server = new CiaoCorsServer(
+    { ...loadConfig(), requireHeaders: false, enableLogging: false, enableCache: false, maxBodySize: bodyLimit },
+    {
+      dnsResolver: () => Promise.resolve(['93.184.216.34']),
+      fetcher: async (_input, init) => {
+        sent.push((await new Response(init?.body).arrayBuffer()).byteLength);
+        return new Response('received');
+      },
     },
-  });
+  );
+
+  const upload = (chunkCount: number) =>
+    new Request('http://localhost/https://upload.example.com/upload', {
+      method: 'POST',
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let index = 0; index < chunkCount; index++) {
+            controller.enqueue(new Uint8Array(chunkSize));
+          }
+          controller.close();
+        },
+      }),
+    });
 
   try {
-    // 1. 80 KiB (>64KiB 阈值，<=100KiB 上限) 应走流式透传并成功
-    const okStream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        for (let i = 0; i < 10; i++) {
-          controller.enqueue(new Uint8Array(8 * 1024));
-        }
-        controller.close();
-      },
-    });
-    const okRes = await server.handleRequest(
-      new Request('http://localhost/https://upload.example.com/ok', {
-        method: 'POST',
-        body: okStream,
-      }),
-    );
-    assertEquals(okRes.status, 200);
-    assertEquals(await okRes.text(), String(80 * 1024));
-    assertEquals(seenReadableStream, true);
+    const accepted = await server.handleRequest(upload(12));
+    assertEquals(accepted.status, 200);
+    assertEquals(await accepted.text(), 'received');
 
-    // 2. 120 KiB（超过 100KiB 上限的无 Content-Length 流）应在流式转发中途截断并返回 413
-    const hugeStream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        for (let i = 0; i < 15; i++) {
-          controller.enqueue(new Uint8Array(8 * 1024));
-        }
-        controller.close();
-      },
-    });
-    const tooLargeRes = await server.handleRequest(
-      new Request('http://localhost/https://upload.example.com/too-large', {
-        method: 'POST',
-        body: hugeStream,
-      }),
-    );
-    assertEquals(tooLargeRes.status, 413);
+    const rejected = await server.handleRequest(upload(13));
+    assertEquals(rejected.status, 413);
+    assertEquals(sent, [bodyLimit]);
   } finally {
     server.cleanup();
   }
@@ -2602,49 +2612,84 @@ Deno.test('Review: API key verification rejects shorter and longer mismatched ke
   });
 });
 
-Deno.test('Review: unconsumed streaming request body is cancelled when upstream responds early', async () => {
-  let sourceCancelled = false;
+Deno.test('Large POST replays its complete body after a 307 redirect', async () => {
+  const payload = 'data'.repeat(20 * 1024);
+  const stub = installNetworkStub(async (url, init) => {
+    const body = await new Response(init?.body).text();
+    assertEquals(init?.method, 'POST');
+    assertEquals(body, payload);
+    return url.endsWith('/start')
+      ? new Response(null, { status: 307, headers: { Location: '/finish' } })
+      : new Response('received');
+  });
+  try {
+    await withServer({ REQUIRE_HEADERS: 'false', ENABLE_LOGGING: 'false', MAX_BODY_SIZE: '102400' }, async (server) => {
+      const response = await server.handleRequest(
+        new Request('http://localhost/https://upload.example.com/start', {
+          method: 'POST',
+          body: payload,
+        }),
+      );
+      assertEquals(response.status, 200);
+      assertEquals(await response.text(), 'received');
+      assertEquals(stub.calls.length, 2);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test('Upstream fetch failures return a generic 502 without retrying POST', async () => {
+  const stub = installNetworkStub(() => Promise.reject(new TypeError('upstream transport closed')));
+  try {
+    await withServer({ REQUIRE_HEADERS: 'false', ENABLE_LOGGING: 'false' }, async (server) => {
+      const response = await server.handleRequest(
+        new Request('http://localhost/https://upload.example.com/start', { method: 'POST' }),
+      );
+      assertEquals(response.status, 502);
+      assertEquals((await response.json()).message, 'Upstream connection failed');
+      assertEquals(stub.calls.length, 1);
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test('A request waiting for DNS during reload cannot fill the new response cache', async () => {
+  const dns = Promise.withResolvers<string[]>();
+  let fetchCount = 0;
   const server = new CiaoCorsServer(
+    { ...loadConfig(), enableCache: true, requireHeaders: false, enableLogging: false },
     {
-      ...loadConfig(),
-      requireHeaders: false,
-      enableLogging: false,
-      enableCache: false,
-      maxBodySize: 256 * 1024,
-    },
-    {
-      dnsResolver: () => Promise.resolve(['93.184.216.34']),
-      // 上游不读取 init.body，直接返回 401
-      fetcher: () => Promise.resolve(new Response('unauthorized', { status: 401 })),
+      dnsResolver: (_host, recordType) => recordType === 'A' ? dns.promise : Promise.resolve([]),
+      fetcher: () => Promise.resolve(new Response(String(++fetchCount))),
     },
   );
-
+  const request = () =>
+    new Request('http://localhost/https://example.com/cache', { headers: { 'x-requested-with': 'test' } });
   try {
-    let produced = 0;
-    const stream = new ReadableStream<Uint8Array>({
-      pull(controller) {
-        if (produced < 20) {
-          produced++;
-          controller.enqueue(new Uint8Array(8 * 1024));
-        } else {
-          controller.close();
-        }
-      },
-      cancel() {
-        sourceCancelled = true;
-      },
+    await withServer({ ENABLE_CACHE: 'true', ENABLE_LOGGING: 'false' }, async () => {
+      const pending = server.handleRequest(request());
+      server.reloadConfig();
+      dns.resolve(['93.184.216.34']);
+      assertEquals(await (await pending).text(), '1');
+      assertEquals(await (await server.handleRequest(request())).text(), '2');
+      assertEquals(await (await server.handleRequest(request())).text(), '2');
     });
-
-    const res = await server.handleRequest(
-      new Request('http://localhost/https://early-reject.example.com/upload', {
-        method: 'POST',
-        body: stream,
-      }),
-    );
-    assertEquals(res.status, 401);
-    assertEquals(await res.text(), 'unauthorized');
-    assertEquals(sourceCancelled, true, 'underlying request stream must be cancelled to prevent handle leaks');
   } finally {
     server.cleanup();
   }
+});
+
+Deno.test('Management reload rejects an invalid domain list and preserves the current configuration', async () => {
+  await withServer({ ALLOWED_DOMAINS: 'example.com', API_KEY: 'management-test-key' }, async (server) => {
+    Deno.env.set('ALLOWED_DOMAINS', '.,...');
+    const headers = { Authorization: 'Bearer management-test-key' };
+    const reload = await server.handleRequest(
+      new Request('http://localhost/_api/reload-config', { method: 'POST', headers }),
+    );
+    assertEquals(reload.status, 500);
+    const current = await server.handleRequest(new Request('http://localhost/_api/config', { headers }));
+    assertEquals((await current.json()).allowedDomains, ['example.com']);
+  });
 });

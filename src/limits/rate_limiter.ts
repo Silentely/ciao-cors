@@ -19,6 +19,7 @@ export class RateLimiter {
         this.cleanup();
       }
     }, cleanupInterval) as unknown as number;
+    Deno.unrefTimer(this.cleanupTimer);
   }
 
   checkLimit(ip: string): boolean {

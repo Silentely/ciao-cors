@@ -309,7 +309,7 @@ cleanup_test_env() {
 main() {
     clear
     print_separator
-    print_status "info" "CIAO-CORS 完整测试套件 v1.3.2"
+    print_status "info" "CIAO-CORS 完整测试套件 v2.0.0"
     print_separator
     
     # 检查依赖

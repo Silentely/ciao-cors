@@ -127,6 +127,7 @@ main() {
         "deploy.sh"
         "diagnose.sh"
         "test-stats.sh"
+        "test-suite.sh"
         "security-check.sh"
         "Dockerfile"
         "README.md"

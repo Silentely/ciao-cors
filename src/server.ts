@@ -6,9 +6,9 @@ import { ConcurrencyLimiter } from './limits/concurrency_limiter.ts';
 import { RateLimiter } from './limits/rate_limiter.ts';
 import { Logger } from './observability/logger.ts';
 import { StatsCollector } from './observability/stats.ts';
-import { prepareRequestBody } from './proxy/body.ts';
+import { processRequestBody } from './proxy/body.ts';
 import { applyCorsOrigin, buildCorsHeaders, buildTargetPath } from './proxy/headers.ts';
-import { type FetcherFn, isIdempotentRequest, performProxy } from './proxy/upstream.ts';
+import { type FetcherFn, performProxy } from './proxy/upstream.ts';
 import { type DnsResolverFn, DnsVerifier } from './security/dns.ts';
 import { fixUrl, resolveTargetHostname } from './security/hostname.ts';
 import { resolveClientIP } from './security/ip.ts';
@@ -58,12 +58,14 @@ export class CiaoCorsServer {
           this.responseCache.cleanup(this.runtime.config.cacheTtl);
         }
       }, 30000) as unknown as number;
+      Deno.unrefTimer(this.cacheCleanupTimer);
     }
   }
 
   async handleRequest(request: Request, remoteAddr?: { hostname: string }): Promise<Response> {
     // 捕获请求级不可变配置与预编译规则快照，避免热重载撕裂
     const { config, compiled } = this.runtime;
+    const responseCache = this.responseCache;
     const requestId = crypto.randomUUID
       ? crypto.randomUUID()
       : `req-${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
@@ -214,13 +216,7 @@ export class CiaoCorsServer {
         );
       }
 
-      let leaseReleased = false;
-      const releaseLease = () => {
-        if (!leaseReleased) {
-          leaseReleased = true;
-          concurrencyLimiter.release(lease);
-        }
-      };
+      const releaseLease = () => concurrencyLimiter.release(lease);
 
       try {
         // Stage 2：动态 DNS 解析与私网 IP 校验
@@ -247,8 +243,7 @@ export class CiaoCorsServer {
         const bypassCache = requestCacheControl.includes('no-cache') || requestCacheControl.includes('no-store');
         const canCheckCache = config.enableCache && config.maxCacheEntries > 0 && request.method === 'GET' &&
           !hasAuthHeader && !bypassCache;
-        const cacheKey = canCheckCache ? this.generateCacheKey(request, targetUrl, headerCheckBypassed) : '';
-        const responseCache = this.responseCache;
+        const cacheKey = canCheckCache ? await this.generateCacheKey(request, targetUrl, headerCheckBypassed) : '';
         const cachedEntry = canCheckCache ? responseCache.get(cacheKey, request.headers) : undefined;
 
         if (cachedEntry && (Date.now() - cachedEntry.timestamp < config.cacheTtl)) {
@@ -277,29 +272,17 @@ export class CiaoCorsServer {
           return response;
         }
 
-        // 不可重试请求支持大体积流式透传（>64KiB），降低低内存容器上传峰值
-        const isIdempotent = isIdempotentRequest(request);
-        const preparedBody = await prepareRequestBody(request, config.maxBodySize, !isIdempotent);
-
-        let proxyResponse: Response;
-        try {
-          proxyResponse = await performProxy(
-            request,
-            targetUrl,
-            config,
-            preparedBody.body,
-            this.dnsVerifier,
-            headerCheckBypassed,
-            this.fetcher,
-            compiled,
-          );
-        } catch (proxyErr) {
-          const overflow = preparedBody.getOverflowError();
-          if (overflow) throw overflow;
-          throw proxyErr;
-        } finally {
-          await preparedBody.cancel();
-        }
+        const body = await processRequestBody(request, config.maxBodySize);
+        const proxyResponse = await performProxy(
+          request,
+          targetUrl,
+          config,
+          body as BodyInit | undefined,
+          this.dnsVerifier,
+          headerCheckBypassed,
+          this.fetcher,
+          compiled,
+        );
 
         const success = proxyResponse.status < 400;
 
@@ -449,33 +432,15 @@ export class CiaoCorsServer {
         throw innerError;
       }
     } catch (error) {
-      this.logger.logError(error as Error, {
+      this.logger.logError(error instanceof Error ? error : new Error('Unknown error'), {
         url: request.url,
         ip: clientIP,
         requestId,
         timestamp: new Date().toISOString(),
       });
 
-      let statusCode = 500;
-      let sanitizedMessage = 'Unknown error';
-
-      if (error instanceof ProxyError) {
-        statusCode = error.statusCode;
-        sanitizedMessage = error.publicMessage;
-      } else if (error instanceof Error) {
-        if (error.message.includes('ENOTFOUND')) {
-          statusCode = 502;
-          sanitizedMessage = 'Target host not found';
-        } else if (error.message.includes('ECONNREFUSED')) {
-          statusCode = 502;
-          sanitizedMessage = 'Connection refused';
-        } else if (error.message.toLowerCase().includes('timeout')) {
-          statusCode = 504;
-          sanitizedMessage = 'Request timeout';
-        } else {
-          sanitizedMessage = 'Proxy error';
-        }
-      }
+      const statusCode = error instanceof ProxyError ? error.statusCode : 500;
+      const sanitizedMessage = error instanceof ProxyError ? error.publicMessage : 'Proxy error';
 
       if (config.enableStats) {
         this.statsCollector.recordRequest(clientIP, 'error', statusCode, Date.now() - startTime, false);
@@ -556,19 +521,20 @@ export class CiaoCorsServer {
     return result === 0;
   }
 
-  private generateCacheKey(
+  private async generateCacheKey(
     request: Request,
     targetUrl: string,
     headerCheckBypassed: boolean,
-  ): string {
+  ): Promise<string> {
     const method = request.method;
     const accept = request.headers.get('accept') || '';
     const acceptLanguage = request.headers.get('accept-language') || '';
     const origin = request.headers.get('origin') || '';
     const headerCheckState = headerCheckBypassed ? '1' : '0';
 
-    // 直接使用完整规范化键（受 maxUrlLength 约束），零哈希计算开销且免疫碰撞/缓存投毒
-    return `${method}\0${targetUrl}\0${origin}\0${accept}\0${acceptLanguage}\0${headerCheckState}`;
+    const keyData = `${method}\0${targetUrl}\0${origin}\0${accept}\0${acceptLanguage}\0${headerCheckState}`;
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(keyData));
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
   }
 
   reloadConfig(): void {
@@ -603,6 +569,7 @@ export class CiaoCorsServer {
           this.responseCache.cleanup(this.runtime.config.cacheTtl);
         }
       }, 30000) as unknown as number;
+      Deno.unrefTimer(this.cacheCleanupTimer);
     }
 
     console.log(`✅ Configuration reloaded successfully [profile: ${newConfig.resourceProfile}]`);

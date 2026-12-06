@@ -30,6 +30,7 @@ export class Logger {
           this.flushLogBuffer();
         }
       }, 30000) as unknown as number;
+      Deno.unrefTimer(this.bufferTimer);
     }
   }
 

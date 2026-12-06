@@ -6,7 +6,7 @@
 # 项目: https://github.com/Silentely/ciao-cors
 
 # ==================== 全局变量 ====================
-SCRIPT_VERSION="1.3.2"
+SCRIPT_VERSION="2.0.0"
 PROJECT_NAME="ciao-cors"
 DEFAULT_PORT=3000
 INSTALL_DIR="/opt/ciao-cors"
@@ -17,6 +17,7 @@ GITHUB_REPO="https://raw.githubusercontent.com/Silentely/ciao-cors/main"
 GITHUB_ARCHIVE_URL="https://github.com/Silentely/ciao-cors/archive/refs/heads/main.tar.gz"
 SYSTEMD_SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 BACKUP_DIR="/opt/ciao-cors/backups"
+PROJECT_BACKUP=""
 LOCK_FILE="/var/lock/ciao-cors-deploy.lock"
 
 # 颜色定义
@@ -539,193 +540,118 @@ install_deno() {
   fi
 }
 
-# 备份当前安装目录的项目源码（支持单文件旧版与模块化 src/ 新版）
+# 备份本次替换涉及的完整源码，兼容旧版单文件安装。
 backup_project_files() {
-    mkdir -p "$BACKUP_DIR"
-    local items=()
-    [[ -f "$INSTALL_DIR/server.ts" ]] && items+=("server.ts")
-    [[ -f "$INSTALL_DIR/main.ts" ]] && items+=("main.ts")
-    [[ -f "$INSTALL_DIR/deno.json" ]] && items+=("deno.json")
-    [[ -d "$INSTALL_DIR/src" ]] && items+=("src")
-
+    PROJECT_BACKUP=""
+    local items=() item
+    for item in server.ts main.ts deno.json src; do
+        [[ ! -e "$INSTALL_DIR/$item" ]] || items+=("$item")
+    done
     if [[ ${#items[@]} -eq 0 ]]; then
         return 0
     fi
 
-    local backup_archive="$BACKUP_DIR/project.backup.$(date +%Y%m%d_%H%M%S).tar.gz"
-    if tar -czf "$backup_archive" -C "$INSTALL_DIR" "${items[@]}" 2>/dev/null; then
-        print_status "info" "已备份现有项目文件到: $backup_archive"
-        return 0
+    local archive
+    archive=$(mktemp "$BACKUP_DIR/project.backup.$(date +%Y%m%d_%H%M%S).XXXXXX.tar.gz") || return 1
+    if ! tar -czf "$archive" -C "$INSTALL_DIR" "${items[@]}"; then
+        rm -f "$archive"
+        return 1
     fi
-
-    # 回退到单文件备份
-    if [[ -f "$INSTALL_DIR/server.ts" ]]; then
-        local backup_file="$BACKUP_DIR/server.ts.backup.$(date +%Y%m%d_%H%M%S)"
-        cp "$INSTALL_DIR/server.ts" "$backup_file"
-        print_status "info" "已备份现有文件到: $backup_file"
-    fi
+    PROJECT_BACKUP=$archive
+    print_status "info" "已备份现有项目文件到: $PROJECT_BACKUP"
 }
 
-# 恢复最近一次项目备份（优先恢复完整归档，兼容旧版单文件备份）
-restore_latest_project_backup() {
-    local latest_archive=$(ls -t "$BACKUP_DIR"/project.backup.*.tar.gz 2>/dev/null | head -1)
-    if [[ -n "$latest_archive" ]]; then
-        print_status "info" "尝试恢复最新项目归档备份: $latest_archive"
-        rm -rf "$INSTALL_DIR/src"
-        if tar -xzf "$latest_archive" -C "$INSTALL_DIR" 2>/dev/null; then
-            [[ -f "$INSTALL_DIR/server.ts" ]] && chmod +x "$INSTALL_DIR/server.ts"
-            return 0
+# 应用已暂存的项目文件。恢复旧版时清理备份中不存在的模块。
+replace_project_files() {
+    local source=$1 item
+    for item in src server.ts main.ts deno.json; do
+        if [[ "$item" == src || ! -e "$source/$item" ]]; then
+            rm -rf -- "$INSTALL_DIR/$item" || return 1
         fi
-    fi
-
-    local latest_backup=$(ls -t "$BACKUP_DIR"/server.ts.backup.* 2>/dev/null | head -1)
-    if [[ -n "$latest_backup" ]]; then
-        print_status "info" "尝试恢复最新单文件备份: $latest_backup"
-        rm -rf "$INSTALL_DIR/src"
-        cp "$latest_backup" "$INSTALL_DIR/server.ts"
-        chmod +x "$INSTALL_DIR/server.ts"
-        return 0
-    fi
-
-    return 1
-}
-
-# 下载或更新项目文件（拉取仓库归档以同步 server.ts + src/ 模块）
-download_project() {
-    print_status "info" "下载项目文件..."
-
-    mkdir -p "$INSTALL_DIR" "$BACKUP_DIR"
-    backup_project_files
-
-    cd "$INSTALL_DIR" || {
-        print_status "error" "无法进入安装目录: $INSTALL_DIR"
-        return $EXIT_GENERAL_ERROR
-    }
-
-    local max_retries=3
-    local retry_count=0
-    local expected_min_size=10240    # 最小 10KB
-    local expected_max_size=10485760 # 最大 10MB
-
-    local malicious_patterns=(
-        "eval\s*\(\s*[\"'][^\"']*[\"']\s*\)"
-        "setTimeout\s*\(\s*[\"'][^\"']*eval"
-        "setInterval\s*\(\s*[\"'][^\"']*eval"
-        "document\s*\.\s*write\s*\("
-        "\.innerHTML\s*=\s*[\"'][^\"']*<script"
-        "\.outerHTML\s*=\s*[\"'][^\"']*<script"
-        "execCommand\s*\("
-        "with\s*\(\s*[^)]*\)\s*\{"
-        "__proto__\s*\[\s*[\"'][^\"']*[\"']\s*\]\s*="
-        "constructor\s*\[\s*[\"']prototype[\"']\s*\]"
-        "rm\s+-rf\s+/"
-        "curl\s+.*\|\s*sh"
-        "wget\s+.*\|\s*sh"
-        "base64\s+-d.*\|\s*sh"
-    )
-    local malicious_strings=(
-        "keylogger"
-        "trojan"
-        "malware"
-        "shellcode"
-    )
-
-    while [[ $retry_count -lt $max_retries ]]; do
-        print_status "info" "尝试下载项目归档 (第 $((retry_count + 1)) 次)..."
-        local tmp_dir
-        tmp_dir=$(mktemp -d "${INSTALL_DIR}/.download.XXXXXX")
-        local archive_file="${tmp_dir}/repo.tar.gz"
-
-        if timeout 180 curl -fsSL --connect-timeout 30 --max-time 120 --retry 2 --retry-delay 5 \
-           --user-agent "CIAO-CORS-Deploy/1.3.2" --fail --location \
-           "$GITHUB_ARCHIVE_URL" -o "$archive_file" 2>/dev/null; then
-            if [[ -s "$archive_file" ]]; then
-                local file_size
-                file_size=$(stat -c%s "$archive_file" 2>/dev/null || wc -c < "$archive_file")
-                if [[ $file_size -gt $expected_min_size ]] && [[ $file_size -lt $expected_max_size ]]; then
-                    if tar -xzf "$archive_file" -C "$tmp_dir" 2>/dev/null; then
-                        local extracted_dir
-                        extracted_dir=$(find "$tmp_dir" -mindepth 1 -maxdepth 1 -type d | head -1)
-                        if [[ -n "$extracted_dir" ]] && \
-                           [[ -f "$extracted_dir/server.ts" ]] && \
-                           [[ -f "$extracted_dir/src/server.ts" ]] && \
-                           [[ -f "$extracted_dir/src/version.ts" ]] && \
-                           head -10 "$extracted_dir/server.ts" | grep -q "CIAO-CORS" && \
-                           grep -q "export default" "$extracted_dir/server.ts" && \
-                           grep -q "class CiaoCorsServer" "$extracted_dir/src/server.ts" && \
-                           grep -q "handleRequest" "$extracted_dir/src/server.ts"; then
-
-                            local has_malicious=false
-                            local detected_pattern=""
-                            for pattern in "${malicious_patterns[@]}"; do
-                                if grep -rqE "$pattern" "$extracted_dir/server.ts" "$extracted_dir/src"; then
-                                    detected_pattern="$pattern"
-                                    has_malicious=true
-                                    break
-                                fi
-                            done
-
-                            if [[ "$has_malicious" == "false" ]]; then
-                                for malicious_str in "${malicious_strings[@]}"; do
-                                    if grep -rqi "$malicious_str" "$extracted_dir/server.ts" "$extracted_dir/src"; then
-                                        detected_pattern="suspicious string: $malicious_str"
-                                        has_malicious=true
-                                        break
-                                    fi
-                                done
-                            fi
-
-                            if [[ "$has_malicious" == "false" ]]; then
-                                rm -rf "$INSTALL_DIR/src.new"
-                                cp -r "$extracted_dir/src" "$INSTALL_DIR/src.new"
-                                cp "$extracted_dir/server.ts" "$INSTALL_DIR/server.ts.new"
-                                [[ -f "$extracted_dir/main.ts" ]] && cp "$extracted_dir/main.ts" "$INSTALL_DIR/main.ts"
-                                [[ -f "$extracted_dir/deno.json" ]] && cp "$extracted_dir/deno.json" "$INSTALL_DIR/deno.json"
-
-                                rm -rf "$INSTALL_DIR/src"
-                                mv "$INSTALL_DIR/src.new" "$INSTALL_DIR/src"
-                                mv "$INSTALL_DIR/server.ts.new" "$INSTALL_DIR/server.ts"
-                                chmod +x "$INSTALL_DIR/server.ts"
-                                rm -rf "$tmp_dir"
-                                print_status "success" "项目文件下载并部署成功 (${file_size} bytes)"
-                                return $EXIT_SUCCESS
-                            else
-                                print_status "error" "下载的文件包含可疑代码模式: $detected_pattern"
-                                print_status "warning" "为安全起见，拒绝安装此文件"
-                                rm -rf "$tmp_dir"
-                                return $EXIT_NETWORK_ERROR
-                            fi
-                        else
-                            print_status "warning" "下载的归档缺少关键模块（server.ts / src/），重试..."
-                        fi
-                    else
-                        print_status "warning" "解压项目归档失败，重试..."
-                    fi
-                else
-                    print_status "warning" "下载的归档大小异常 (${file_size} bytes，期望: ${expected_min_size}-${expected_max_size})，重试..."
-                fi
-            else
-                print_status "warning" "下载的归档为空，重试..."
-            fi
-        else
-            print_status "warning" "下载失败，重试..."
-        fi
-
-        rm -rf "$tmp_dir"
-        retry_count=$((retry_count + 1))
-        if [[ $retry_count -lt $max_retries ]]; then
-            sleep 5
+        if [[ -e "$source/$item" ]]; then
+            mv -T -- "$source/$item" "$INSTALL_DIR/$item" || return 1
         fi
     done
+}
 
-    print_status "error" "项目文件下载失败，已重试 $max_retries 次"
-
-    if restore_latest_project_backup; then
-        print_status "warning" "已恢复备份文件，但建议稍后重试更新"
-        return $EXIT_SUCCESS
+restore_project_backup() {
+    local staged result=0
+    staged=$(mktemp -d "$INSTALL_DIR/.restore.XXXXXX") || return 1
+    if [[ -n "$PROJECT_BACKUP" ]]; then
+        print_status "info" "恢复本次更新前的备份: $PROJECT_BACKUP"
+        if ! tar -xzf "$PROJECT_BACKUP" --no-same-owner --no-same-permissions -C "$staged"; then
+            rm -rf -- "$staged"
+            return 1
+        fi
     fi
+    replace_project_files "$staged" || result=1
+    rm -rf -- "$staged"
+    return "$result"
+}
 
-    return $EXIT_NETWORK_ERROR
+# 只提取 GitHub 归档中安装所需的普通文件和目录。
+extract_project_files() {
+    local archive=$1 destination=$2 root=ciao-cors-main
+    local members=("$root/server.ts" "$root/main.ts" "$root/deno.json" "$root/src")
+    local listing
+    listing=$(tar -tvzf "$archive" -- "${members[@]}") || return 1
+    if ! awk '$1 !~ /^[-d]/ { exit 1 }' <<< "$listing"; then
+        return 1
+    fi
+    tar -xzf "$archive" --no-same-owner --no-same-permissions -C "$destination" -- "${members[@]}" &&
+        [[ -f "$destination/$root/server.ts" && -f "$destination/$root/main.ts" &&
+           -f "$destination/$root/deno.json" && -f "$destination/$root/src/version.ts" ]]
+}
+
+download_project() {
+    print_status "info" "下载项目文件..."
+    if ! command -v tar >/dev/null || ! command -v deno >/dev/null; then
+        print_status "error" "安装项目需要 tar 和 Deno"
+        return "$EXIT_GENERAL_ERROR"
+    fi
+    mkdir -p "$INSTALL_DIR" "$BACKUP_DIR" || return "$EXIT_GENERAL_ERROR"
+
+    local attempt tmp_dir archive staged
+    for attempt in 1 2 3; do
+        tmp_dir=$(mktemp -d "$INSTALL_DIR/.download.XXXXXX") || return "$EXIT_GENERAL_ERROR"
+        archive="$tmp_dir/repo.tar.gz"
+        staged="$tmp_dir/ciao-cors-main"
+        print_status "info" "尝试下载项目归档 (第 $attempt 次)..."
+
+        if ! timeout 180 curl -fsSL --connect-timeout 30 --max-time 120 --retry 2 --retry-delay 5 \
+            --max-filesize 10485760 --user-agent "CIAO-CORS-Deploy/$SCRIPT_VERSION" \
+            "$GITHUB_ARCHIVE_URL" -o "$archive" ||
+            ! extract_project_files "$archive" "$tmp_dir"; then
+            print_status "warning" "项目归档下载或解压失败"
+            rm -rf -- "$tmp_dir"
+            if [[ "$attempt" -lt 3 ]]; then sleep 5; fi
+            continue
+        fi
+
+        if ! (cd "$staged" && deno check --no-remote server.ts main.ts) ||
+            ! chmod +x "$staged/server.ts" || ! backup_project_files; then
+            print_status "error" "暂存源码校验或备份失败，已保留现有安装"
+            rm -rf -- "$tmp_dir"
+            return "$EXIT_GENERAL_ERROR"
+        fi
+
+        if ! replace_project_files "$staged"; then
+            print_status "error" "项目文件替换失败，尝试恢复"
+            rm -rf -- "$tmp_dir"
+            if ! restore_project_backup; then
+                print_status "error" "恢复失败，请检查备份: $PROJECT_BACKUP"
+                return "$EXIT_SERVICE_ERROR"
+            fi
+            return "$EXIT_GENERAL_ERROR"
+        fi
+
+        rm -rf -- "$tmp_dir"
+        print_status "success" "项目文件下载并部署成功"
+        return "$EXIT_SUCCESS"
+    done
+
+    print_status "error" "项目文件下载失败，已重试 3 次"
+    return "$EXIT_NETWORK_ERROR"
 }
 
 # 验证端口号
@@ -1500,7 +1426,11 @@ start_service() {
         print_status "error" "服务启动超时"
         print_status "info" "查看服务状态和日志..."
         systemctl status "$SERVICE_NAME" --no-pager -l
-        view_logs
+        if [[ -f "$LOG_FILE" ]]; then
+            tail -n 30 "$LOG_FILE"
+        else
+            journalctl -u "$SERVICE_NAME" -n 30 --no-pager
+        fi
         return $EXIT_SERVICE_ERROR
     else
         print_status "error" "无法启动服务"
@@ -2602,9 +2532,6 @@ update_service() {
   # 创建备份目录
   mkdir -p "$BACKUP_DIR"
 
-  # 备份当前版本（完整归档 server.ts + src/）
-  backup_project_files
-
   # 备份配置文件
   if [[ -f "$CONFIG_FILE" ]]; then
       local config_backup="$BACKUP_DIR/config.env.backup.$(date +%Y%m%d_%H%M%S)"
@@ -2634,18 +2561,21 @@ update_service() {
               return $EXIT_SUCCESS
           else
               print_status "error" "服务启动失败，尝试恢复备份..."
+              if ! systemctl stop "$SERVICE_NAME"; then
+                  print_status "error" "无法停止启动失败的服务，备份保留在: $PROJECT_BACKUP"
+                  return "$EXIT_SERVICE_ERROR"
+              fi
 
               # 恢复备份（支持归档与旧版单文件回滚）
-              if restore_latest_project_backup; then
+              if restore_project_backup; then
                   if start_service; then
                       print_status "warning" "已恢复到之前版本"
-                      return $EXIT_SUCCESS
                   else
                       print_status "error" "恢复备份后仍无法启动服务"
-                      return $EXIT_SERVICE_ERROR
                   fi
+                  return "$EXIT_SERVICE_ERROR"
               else
-                  print_status "error" "未找到备份文件"
+                  print_status "error" "恢复备份失败，请检查: $PROJECT_BACKUP"
                   return $EXIT_GENERAL_ERROR
               fi
           fi
@@ -2654,14 +2584,15 @@ update_service() {
           return $EXIT_SUCCESS
       fi
   else
+      local result=$?
       print_status "error" "更新失败"
 
       # 如果服务之前在运行，尝试启动原服务
-      if [[ "$was_running" == "true" ]]; then
-          start_service || print_status "warning" "原服务也无法启动"
+      if [[ "$was_running" == "true" && "$result" -ne "$EXIT_SERVICE_ERROR" ]]; then
+          start_service || return "$EXIT_SERVICE_ERROR"
       fi
 
-      return $EXIT_NETWORK_ERROR
+      return "$result"
   fi
 }
 

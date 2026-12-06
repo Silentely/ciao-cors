@@ -208,7 +208,11 @@ export function loadConfig(): Config {
   config.allowedOrigins = validateArrayConfig(config.allowedOrigins, 'ALLOWED_ORIGINS');
   config.blockedIPs = validateArrayConfig(config.blockedIPs, 'BLOCKED_IPS');
   config.blockedDomains = normalizeDomainList(validateArrayConfig(config.blockedDomains, 'BLOCKED_DOMAINS'));
-  config.allowedDomains = normalizeDomainList(validateArrayConfig(config.allowedDomains, 'ALLOWED_DOMAINS'));
+  const allowedDomains = validateArrayConfig(config.allowedDomains, 'ALLOWED_DOMAINS');
+  config.allowedDomains = normalizeDomainList(allowedDomains);
+  if (allowedDomains.length > 0 && config.allowedDomains.length === 0) {
+    throw new Error('ALLOWED_DOMAINS contains no valid domain entries');
+  }
   config.blockedKeywords = validateArrayConfig(config.blockedKeywords, 'BLOCKED_KEYWORDS');
   config.dropHeaders = validateArrayConfig(config.dropHeaders, 'DROP_HEADERS').map((h) => h.toLowerCase());
   config.trustedProxies = validateArrayConfig(config.trustedProxies, 'TRUSTED_PROXIES');

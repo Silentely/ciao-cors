@@ -1,15 +1,15 @@
 # syntax=docker/dockerfile:1.7
-ARG DENO_VERSION=2.1.9
+ARG DENO_VERSION=2.9.6
 
 FROM denoland/deno:${DENO_VERSION} AS builder
 WORKDIR /app
-COPY deno.json server.ts main.ts ./
+COPY deno.json deno.lock server.ts main.ts ./
 COPY src ./src
-RUN deno check server.ts main.ts
+RUN deno task check
 
 FROM denoland/deno:${DENO_VERSION}
 
-ARG VERSION=1.3.2
+ARG VERSION=2.0.0
 ARG GIT_SHA=unknown
 ARG BUILD_DATE=unknown
 
@@ -31,7 +31,7 @@ ENV PORT=3000 \
 
 RUN mkdir -p /deno-dir && chown -R deno:deno /deno-dir /app
 
-COPY --from=builder --chown=deno:deno /app/deno.json /app/server.ts /app/main.ts ./
+COPY --from=builder --chown=deno:deno /app/deno.json /app/deno.lock /app/server.ts /app/main.ts ./
 COPY --from=builder --chown=deno:deno /app/src ./src
 COPY --chown=deno:deno LICENSE* ./
 

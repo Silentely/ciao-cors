@@ -35,7 +35,7 @@ jobs:
       - name: Setup Deno
         uses: denoland/setup-deno@v2
         with:
-          deno-version: v2.x
+          deno-version: v2.9.6
 
       - name: Verify Version Consistency
         id: verify-version
@@ -65,6 +65,9 @@ jobs:
 
       - name: Run Unit & Integration Tests
         run: deno task test
+
+      - name: Test deployment download and rollback
+        run: bash deploy_test.sh
 
       - name: Test the Dockerfile runtime
         run: |

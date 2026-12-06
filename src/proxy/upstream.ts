@@ -1,5 +1,6 @@
 import type { CompiledConfig, Config } from '../config.ts';
 import {
+  ProxyError,
   RedirectBlockedError,
   TooManyRedirectsError,
   UpstreamConnectionError,
@@ -15,7 +16,7 @@ export type FetcherFn = (input: string | URL | Request, init?: RequestInit) => P
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS']);
 
-export function isIdempotentRequest(request: Request): boolean {
+function isIdempotentRequest(request: Request): boolean {
   return IDEMPOTENT_METHODS.has(request.method) || request.headers.has('idempotency-key');
 }
 
@@ -39,24 +40,6 @@ export async function performProxy(
   const retryDelay = [100, 300];
   const maxRedirects = 5;
   const isIdempotent = isIdempotentRequest(request);
-
-  const shouldRetry = (error: unknown, attempt: number): boolean => {
-    if (attempt >= maxRetries || !isIdempotent) return false;
-    if (error instanceof Error) {
-      const message = error.message.toLowerCase();
-      return message.includes('network') ||
-        message.includes('connection') ||
-        message.includes('econnrefused') ||
-        message.includes('timeout') ||
-        message.includes('fetch');
-    }
-    return false;
-  };
-
-  const shouldRetryStatus = (status: number, attempt: number): boolean => {
-    if (attempt >= maxRetries || !isIdempotent) return false;
-    return status === 502 || status === 503 || status === 504 || status === 429;
-  };
 
   const validateRedirectTarget = async (location: string, baseUrl: string): Promise<string> => {
     let resolved: URL;
@@ -96,7 +79,8 @@ export async function performProxy(
     return check.targetUrl.toString();
   };
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  for (let attempt = 0;; attempt++) {
+    const canRetry = isIdempotent && attempt < maxRetries;
     const headers = new Headers(originalHeaders);
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), config.timeout);
@@ -108,14 +92,22 @@ export async function performProxy(
       let redirectCount = 0;
 
       while (true) {
-        const response = await fetchFn(currentUrl, {
-          method,
-          headers,
-          body: currentBody,
-          signal: controller.signal,
-          redirect: 'manual',
-          cache: request.headers.get('cache-control')?.includes('no-cache') ? 'no-cache' : 'default',
-        });
+        let response: Response;
+        try {
+          response = await fetchFn(currentUrl, {
+            method,
+            headers,
+            body: currentBody,
+            signal: controller.signal,
+            redirect: 'manual',
+            cache: request.headers.get('cache-control')?.includes('no-cache') ? 'no-cache' : 'default',
+          });
+        } catch (error) {
+          if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+            throw new UpstreamTimeoutError();
+          }
+          throw new UpstreamConnectionError();
+        }
 
         const location = response.headers.get('location');
         if (REDIRECT_STATUS.has(response.status) && location) {
@@ -148,40 +140,26 @@ export async function performProxy(
           continue;
         }
 
-        if (attempt < maxRetries && shouldRetryStatus(response.status, attempt)) {
-          console.warn(`Attempt ${attempt + 1} failed with status ${response.status}, retrying...`);
+        if (canRetry && [502, 503, 504, 429].includes(response.status)) {
+          if (config.enableLogging) {
+            console.warn(`Attempt ${attempt + 1} failed with status ${response.status}, retrying...`);
+          }
           await response.body?.cancel();
-          clearTimeout(timeoutId);
-          await new Promise((resolve) => setTimeout(resolve, retryDelay[attempt]));
           break;
         }
 
-        clearTimeout(timeoutId);
         return response;
       }
     } catch (error) {
+      if (!canRetry || !(error instanceof ProxyError && error.retryable)) {
+        throw error;
+      }
+      if (config.enableLogging) {
+        console.warn(`Attempt ${attempt + 1} failed: ${error.publicMessage}, retrying...`);
+      }
+    } finally {
       clearTimeout(timeoutId);
-
-      if (error instanceof Error && error.name === 'AbortError') {
-        if (attempt < maxRetries && isIdempotent) {
-          console.warn(`Attempt ${attempt + 1} timed out, retrying...`);
-          await new Promise((resolve) => setTimeout(resolve, retryDelay[attempt]));
-          continue;
-        }
-        throw new UpstreamTimeoutError();
-      }
-
-      if (shouldRetry(error, attempt)) {
-        console.warn(
-          `Attempt ${attempt + 1} failed: ${error instanceof Error ? error.message : 'Unknown error'}, retrying...`,
-        );
-        await new Promise((resolve) => setTimeout(resolve, retryDelay[attempt]));
-        continue;
-      }
-
-      throw error;
     }
+    await new Promise((resolve) => setTimeout(resolve, retryDelay[attempt]));
   }
-
-  throw new UpstreamConnectionError('Proxy request failed after retries', 'Proxy error');
 }

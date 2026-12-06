@@ -51,7 +51,7 @@ export class UpstreamTimeoutError extends ProxyError {
 }
 
 export class UpstreamConnectionError extends ProxyError {
-  constructor(message: string, publicMessage = 'Upstream connection failed') {
+  constructor(message = 'Upstream connection failed', publicMessage = 'Upstream connection failed') {
     super(502, 'UPSTREAM_CONNECTION_ERROR', message, { publicMessage, retryable: true });
     this.name = 'UpstreamConnectionError';
   }
