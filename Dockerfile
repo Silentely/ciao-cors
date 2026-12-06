@@ -4,6 +4,7 @@ ARG DENO_VERSION=2.1.9
 FROM denoland/deno:${DENO_VERSION} AS builder
 WORKDIR /app
 COPY deno.json server.ts main.ts ./
+COPY src ./src
 RUN deno check server.ts main.ts
 
 FROM denoland/deno:${DENO_VERSION}
@@ -31,6 +32,7 @@ ENV PORT=3000 \
 RUN mkdir -p /deno-dir && chown -R deno:deno /deno-dir /app
 
 COPY --from=builder --chown=deno:deno /app/deno.json /app/server.ts /app/main.ts ./
+COPY --from=builder --chown=deno:deno /app/src ./src
 COPY --chown=deno:deno LICENSE* ./
 
 USER deno

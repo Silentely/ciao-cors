@@ -197,8 +197,8 @@ test_management_api() {
         print_status "fail" "版本API异常"
     fi
     
-    # 测试配置重载
-    local reload_response=$(curl -s "http://localhost:$TEST_PORT/_api/reload-config?key=$TEST_API_KEY")
+    # 测试配置重载（写操作使用 POST）
+    local reload_response=$(curl -s -X POST "http://localhost:$TEST_PORT/_api/reload-config?key=$TEST_API_KEY")
     if echo "$reload_response" | grep -q '"success":true'; then
         print_status "pass" "配置重载正常"
     else

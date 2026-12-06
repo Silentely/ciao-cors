@@ -41,11 +41,11 @@ jobs:
         id: verify-version
         run: |
           DENO_VER=$(jq -r '.version' deno.json)
-          SERVER_VER=$(grep -o "const VERSION = '[0-9]\+\.[0-9]\+\.[0-9]\+'" server.ts | head -1 | sed "s/const VERSION = '//;s/'//")
+          SERVER_VER=$(grep -o "export const VERSION = '[0-9]\+\.[0-9]\+\.[0-9]\+'" src/version.ts | head -1 | sed "s/export const VERSION = '//;s/'//")
           echo "deno.json version: $DENO_VER"
-          echo "server.ts VERSION: $SERVER_VER"
+          echo "src/version.ts VERSION: $SERVER_VER"
           if [ "$DENO_VER" != "$SERVER_VER" ]; then
-            echo "::error::Version mismatch: deno.json ($DENO_VER) != server.ts ($SERVER_VER)"
+            echo "::error::Version mismatch: deno.json ($DENO_VER) != src/version.ts ($SERVER_VER)"
             exit 1
           fi
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then

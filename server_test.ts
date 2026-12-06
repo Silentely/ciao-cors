@@ -1,4 +1,5 @@
 import { assertEquals, assertMatch, assertNotEquals, assertRejects } from 'jsr:@std/assert@1.0.19';
+import { StatsCollector } from './src/observability/stats.ts';
 import defaultExport, {
   buildProxyHeaders,
   buildTargetPath,
@@ -254,7 +255,7 @@ Deno.test('SSRF Protection: blocks redirects to private addresses', async () => 
   try {
     await withServer({ REQUIRE_HEADERS: 'false', ENABLE_LOGGING: 'false' }, async (server) => {
       const res = await server.handleRequest(new Request('http://localhost:3000/redirect.example.com/start'));
-      assertEquals(res.status, 500);
+      assertEquals(res.status, 403);
       const body = await res.json();
       assertEquals(body.error, true);
       assertMatch(body.message, /Redirect blocked/);
@@ -473,9 +474,18 @@ Deno.test('Management API endpoints, masking and auth', async () => {
     const configData = await res3.json();
     assertEquals(configData.apiKey, '***');
 
-    // 4. 授权访问 _api/clear-cache
+    // 4. 授权访问 _api/clear-cache（写操作要求 POST）
+    const res4Get = await server.handleRequest(
+      new Request('http://localhost:3000/_api/clear-cache', {
+        headers: { 'Authorization': 'Bearer admin-secret-999' },
+      }),
+    );
+    assertEquals(res4Get.status, 405);
+    assertEquals(res4Get.headers.get('allow'), 'POST');
+
     const res4 = await server.handleRequest(
       new Request('http://localhost:3000/_api/clear-cache', {
+        method: 'POST',
         headers: { 'Authorization': 'Bearer admin-secret-999' },
       }),
     );
@@ -1176,7 +1186,7 @@ Deno.test('Header exemption: redirect to non-exempt domain cannot bypass header 
       const res = await server.handleRequest(
         new Request('http://localhost:3000/redir-exempt.example.net/start'),
       );
-      assertEquals(res.status, 500);
+      assertEquals(res.status, 403);
       const body = await res.json();
       assertMatch(body.message, /Redirect blocked/);
       assertEquals(stub.calls.length, 1, 'redirect target must not be fetched');
@@ -1219,7 +1229,7 @@ Deno.test('Header exemption: cached response cannot bypass redirect re-check', a
 
       // 同路径的无头请求必须重新执行头校验与重定向复检，不能命中上面写入的缓存。
       const res = await server.handleRequest(new Request(target));
-      assertEquals(res.status, 500);
+      assertEquals(res.status, 403);
       const body = await res.json();
       assertMatch(body.message, /Redirect blocked/);
       assertEquals(stub.calls.length, 3, 'header-less request must not reuse the cached response');
@@ -2246,5 +2256,395 @@ Deno.test('Cache: a zero entry limit stores no response and reserves no streamin
     });
   } finally {
     stub.restore();
+  }
+});
+
+Deno.test('P0: domain blocklist/allowlist matching is case-insensitive and strips trailing dot', async () => {
+  const stub = installNetworkStub(() => new Response('ok', { status: 200 }));
+  try {
+    await withServer({
+      REQUIRE_HEADERS: 'false',
+      ENABLE_LOGGING: 'false',
+      BLOCKED_DOMAINS: 'Blocked.Example.COM.,Evil.Org',
+      ALLOWED_DOMAINS: 'Allowed.Example.NET.',
+    }, async (server) => {
+      const blocked = await server.handleRequest(
+        new Request('http://localhost:3000/https://sub.blocked.example.com/a'),
+      );
+      assertEquals(blocked.status, 403);
+
+      const allowed = await server.handleRequest(
+        new Request('http://localhost:3000/https://api.allowed.example.net/ok'),
+      );
+      assertEquals(allowed.status, 200);
+      assertEquals(await allowed.text(), 'ok');
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test('P0: IPv6 CIDR matching works for TRUSTED_PROXIES and BLOCKED_IPS', async () => {
+  assertEquals(isTrustedIP('2400:cb00:2048:1::c629:d7a2', ['2400:cb00::/32']), true);
+  assertEquals(isTrustedIP('2400:cb01::1', ['2400:cb00::/32']), false);
+  assertEquals(isTrustedIP('0:0:0:0:0:0:0:1', ['::1']), true);
+  assertEquals(isTrustedIP('[2001:db8::abcd]', ['2001:db8::/32']), true);
+
+  await withServer({
+    REQUIRE_HEADERS: 'false',
+    ENABLE_LOGGING: 'false',
+    BLOCKED_IPS: '2001:db8:abcd::/48,203.0.113.0/24',
+  }, async (server) => {
+    const blockedV6 = await server.handleRequest(
+      new Request('http://localhost:3000/https://example.com/test'),
+      { hostname: '2001:db8:abcd::42' },
+    );
+    assertEquals(blockedV6.status, 403);
+
+    const blockedV4Cidr = await server.handleRequest(
+      new Request('http://localhost:3000/https://example.com/test'),
+      { hostname: '203.0.113.99' },
+    );
+    assertEquals(blockedV4Cidr.status, 403);
+  });
+});
+
+Deno.test('P0: Management API mutation endpoints require POST', async () => {
+  await withServer({ ENABLE_LOGGING: 'false', ENABLE_STATS: 'true' }, async (server) => {
+    for (const path of ['reset-stats', 'clear-cache', 'reload-config']) {
+      const getRes = await server.handleRequest(new Request(`http://localhost:3000/_api/${path}`));
+      assertEquals(getRes.status, 405, `GET /_api/${path} must return 405`);
+      assertEquals(getRes.headers.get('allow'), 'POST');
+
+      const postRes = await server.handleRequest(
+        new Request(`http://localhost:3000/_api/${path}`, { method: 'POST' }),
+      );
+      assertEquals(postRes.status, 200, `POST /_api/${path} must succeed`);
+    }
+  });
+});
+
+Deno.test('P0: Typed proxy errors map to accurate HTTP status codes (504 timeout, 502 too many redirects)', async () => {
+  const timeoutStub = installNetworkStub((_url, init) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        reject(err);
+      });
+    })
+  );
+  try {
+    await withServer({ REQUIRE_HEADERS: 'false', ENABLE_LOGGING: 'false', TIMEOUT: '25' }, async (server) => {
+      const res = await server.handleRequest(
+        new Request('http://localhost:3000/https://slow.example.com/wait', { method: 'POST' }),
+      );
+      assertEquals(res.status, 504);
+    });
+  } finally {
+    timeoutStub.restore();
+  }
+
+  const loopStub = installNetworkStub(() =>
+    new Response(null, { status: 302, headers: { Location: 'https://loop.example.com/next' } })
+  );
+  try {
+    await withServer({ REQUIRE_HEADERS: 'false', ENABLE_LOGGING: 'false' }, async (server) => {
+      const res = await server.handleRequest(new Request('http://localhost:3000/https://loop.example.com/start'));
+      assertEquals(res.status, 502);
+    });
+  } finally {
+    loopStub.restore();
+  }
+});
+
+Deno.test('P1: reloadConfig isolates pending cache reservation bytes between old and new cache instances', async () => {
+  let controllerRef!: ReadableStreamDefaultController<Uint8Array>;
+  const server = new CiaoCorsServer(
+    {
+      ...loadConfig(),
+      requireHeaders: false,
+      enableLogging: false,
+      enableCache: true,
+      maxCacheEntries: 10,
+      maxCacheBytes: 1024,
+      maxCacheEntryBytes: 512,
+    },
+    {
+      dnsResolver: () => Promise.resolve(['93.184.216.34']),
+      fetcher: () =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controllerRef = controller;
+                controller.enqueue(new Uint8Array(64));
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/octet-stream' } },
+          ),
+        ),
+    },
+  );
+
+  try {
+    const res = await server.handleRequest(new Request('http://localhost/reload-cache.example.com/stream'));
+    const reader = res.body!.getReader();
+    await reader.read();
+
+    // 重载前旧缓存已预留 128 字节（2x）
+    const beforeReload = await (await server.handleRequest(new Request('http://localhost/_api/stats'))).json();
+    assertEquals(beforeReload.cache.pendingReservedBytes, 128);
+
+    // 触发配置重载，替换为全新的 ByteLRUCache
+    server.reloadConfig();
+    const afterReload = await (await server.handleRequest(new Request('http://localhost/_api/stats'))).json();
+    assertEquals(afterReload.cache.pendingReservedBytes, 0);
+
+    // 结束旧流，旧预留的释放不能把新缓存的 pendingReservedBytes 扣成负数或串账
+    controllerRef.close();
+    await reader.read();
+    const afterClose = await (await server.handleRequest(new Request('http://localhost/_api/stats'))).json();
+    assertEquals(afterClose.cache.pendingReservedBytes, 0);
+  } finally {
+    server.cleanup();
+  }
+});
+
+Deno.test('P1: DnsVerifier cache is isolated per CiaoCorsServer instance via DI', async () => {
+  let callsA = 0;
+  let callsB = 0;
+  const baseConfig = { ...loadConfig(), requireHeaders: false, enableLogging: false, enableCache: false };
+
+  const serverA = new CiaoCorsServer(baseConfig, {
+    dnsResolver: () => {
+      callsA++;
+      return Promise.resolve(['93.184.216.34']);
+    },
+    fetcher: () => Promise.resolve(new Response('from-A', { status: 200 })),
+  });
+  const serverB = new CiaoCorsServer(baseConfig, {
+    dnsResolver: () => {
+      callsB++;
+      return Promise.resolve(['127.0.0.1']);
+    },
+    fetcher: () => Promise.resolve(new Response('from-B', { status: 200 })),
+  });
+
+  try {
+    const resA = await serverA.handleRequest(new Request('http://localhost/https://shared-host.example.com/a'));
+    assertEquals(resA.status, 200);
+    assertEquals(await resA.text(), 'from-A');
+
+    // serverB 不应复用 serverA 的 DNS 缓存，必须按自身解析器拦截私网 IP
+    const resB = await serverB.handleRequest(new Request('http://localhost/https://shared-host.example.com/b'));
+    assertEquals(resB.status, 403);
+    assertEquals(callsA > 0, true);
+    assertEquals(callsB > 0, true);
+  } finally {
+    serverA.cleanup();
+    serverB.cleanup();
+  }
+});
+
+Deno.test('P2: pre-flight validation blocks forbidden domains before DNS lookup or concurrency acquisition', async () => {
+  let dnsCalls = 0;
+  let releaseUpstream!: () => void;
+  const baseConfig = {
+    ...loadConfig(),
+    requireHeaders: false,
+    enableLogging: false,
+    enableCache: false,
+    concurrentLimit: 1,
+    totalConcurrentLimit: 1,
+    blockedDomains: ['blocked.example.com'],
+  };
+
+  const server = new CiaoCorsServer(baseConfig, {
+    dnsResolver: () => {
+      dnsCalls++;
+      return Promise.resolve(['93.184.216.34']);
+    },
+    fetcher: () =>
+      new Promise((resolve) => {
+        releaseUpstream = () => resolve(new Response('done', { status: 200 }));
+      }),
+  });
+
+  try {
+    // 占满唯一并发槽
+    const inFlight = server.handleRequest(new Request('http://localhost/https://good.example.com/slow'));
+    await new Promise((r) => setTimeout(r, 10));
+    const dnsBeforeBlocked = dnsCalls;
+
+    // 黑名单域名应在 Stage 1 直接返回 403，不触发 DNS 且不受并发槽满影响
+    const blocked = await server.handleRequest(new Request('http://localhost/https://blocked.example.com/nope'));
+    assertEquals(blocked.status, 403);
+    assertEquals(dnsCalls, dnsBeforeBlocked);
+
+    releaseUpstream();
+    const okRes = await inFlight;
+    assertEquals(okRes.status, 200);
+    assertEquals(await okRes.text(), 'done');
+  } finally {
+    server.cleanup();
+  }
+});
+
+Deno.test('P2: large non-idempotent POST streams body without full buffering and rejects overflow with 413', async () => {
+  let seenReadableStream = false;
+  const baseConfig = {
+    ...loadConfig(),
+    requireHeaders: false,
+    enableLogging: false,
+    enableCache: false,
+    maxBodySize: 100 * 1024, // 100 KiB
+  };
+
+  const server = new CiaoCorsServer(baseConfig, {
+    dnsResolver: () => Promise.resolve(['93.184.216.34']),
+    fetcher: async (_input, init) => {
+      if (init?.body instanceof ReadableStream) {
+        seenReadableStream = true;
+        const reader = init.body.getReader();
+        let bytes = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          bytes += value.byteLength;
+        }
+        return new Response(String(bytes), { status: 200 });
+      }
+      return new Response('buffered', { status: 200 });
+    },
+  });
+
+  try {
+    // 1. 80 KiB (>64KiB 阈值，<=100KiB 上限) 应走流式透传并成功
+    const okStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < 10; i++) {
+          controller.enqueue(new Uint8Array(8 * 1024));
+        }
+        controller.close();
+      },
+    });
+    const okRes = await server.handleRequest(
+      new Request('http://localhost/https://upload.example.com/ok', {
+        method: 'POST',
+        body: okStream,
+      }),
+    );
+    assertEquals(okRes.status, 200);
+    assertEquals(await okRes.text(), String(80 * 1024));
+    assertEquals(seenReadableStream, true);
+
+    // 2. 120 KiB（超过 100KiB 上限的无 Content-Length 流）应在流式转发中途截断并返回 413
+    const hugeStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < 15; i++) {
+          controller.enqueue(new Uint8Array(8 * 1024));
+        }
+        controller.close();
+      },
+    });
+    const tooLargeRes = await server.handleRequest(
+      new Request('http://localhost/https://upload.example.com/too-large', {
+        method: 'POST',
+        body: hugeStream,
+      }),
+    );
+    assertEquals(tooLargeRes.status, 413);
+  } finally {
+    server.cleanup();
+  }
+});
+
+Deno.test('Review: StatsCollector O(1) ring buffer keeps accurate sliding average and retains hot domains via LRU', () => {
+  const collector = new StatsCollector(true);
+  try {
+    // 先写入 1000 个 10ms 样本
+    for (let i = 0; i < 1000; i++) {
+      collector.recordRequest('1.1.1.1', 'hot.example.com', 200, 10, true);
+    }
+    assertEquals(collector.getStats().averageResponseTime, 10);
+
+    // 再写入 1000 个 30ms 样本，滑窗应完全覆盖旧样本，均值精确为 30ms
+    for (let i = 0; i < 1000; i++) {
+      // 中途穿插 600 个不同冷域名，期间多次访问 hot.example.com 应刷新其 LRU 顺序不被淘汰
+      const domain = i % 100 === 0 ? 'hot.example.com' : `cold-${i}.example.com`;
+      collector.recordRequest('1.1.1.1', domain, 200, 30, true);
+    }
+    const stats = collector.getStats();
+    assertEquals(stats.averageResponseTime, 30);
+    assertEquals(stats.topDomains.has('hot.example.com'), true);
+  } finally {
+    collector.destroy();
+  }
+});
+
+Deno.test('Review: API key verification rejects shorter and longer mismatched keys', async () => {
+  await withServer({ API_KEY: 'exact-secret-key', ENABLE_LOGGING: 'false' }, async (server) => {
+    for (const candidate of ['exact', 'exact-secret-key-extra', 'exact-secret-keY', '']) {
+      const res = await server.handleRequest(
+        new Request('http://localhost:3000/_api/health', {
+          headers: candidate ? { 'Authorization': `Bearer ${candidate}` } : undefined,
+        }),
+      );
+      assertEquals(res.status, 401);
+    }
+    const ok = await server.handleRequest(
+      new Request('http://localhost:3000/_api/health', {
+        headers: { 'Authorization': 'Bearer exact-secret-key' },
+      }),
+    );
+    assertEquals(ok.status, 200);
+  });
+});
+
+Deno.test('Review: unconsumed streaming request body is cancelled when upstream responds early', async () => {
+  let sourceCancelled = false;
+  const server = new CiaoCorsServer(
+    {
+      ...loadConfig(),
+      requireHeaders: false,
+      enableLogging: false,
+      enableCache: false,
+      maxBodySize: 256 * 1024,
+    },
+    {
+      dnsResolver: () => Promise.resolve(['93.184.216.34']),
+      // 上游不读取 init.body，直接返回 401
+      fetcher: () => Promise.resolve(new Response('unauthorized', { status: 401 })),
+    },
+  );
+
+  try {
+    let produced = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (produced < 20) {
+          produced++;
+          controller.enqueue(new Uint8Array(8 * 1024));
+        } else {
+          controller.close();
+        }
+      },
+      cancel() {
+        sourceCancelled = true;
+      },
+    });
+
+    const res = await server.handleRequest(
+      new Request('http://localhost/https://early-reject.example.com/upload', {
+        method: 'POST',
+        body: stream,
+      }),
+    );
+    assertEquals(res.status, 401);
+    assertEquals(await res.text(), 'unauthorized');
+    assertEquals(sourceCancelled, true, 'underlying request stream must be cancelled to prevent handle leaks');
+  } finally {
+    server.cleanup();
   }
 });

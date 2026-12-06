@@ -25,8 +25,8 @@ print_status() {
 get_current_version() {
     local version=""
 
-    # 从 server.ts 的 VERSION 常量中提取（唯一数据源）
-    version=$(grep -o "const VERSION = '[0-9]\+\.[0-9]\+\.[0-9]\+'" server.ts | head -1 | sed "s/const VERSION = '//;s/'//")
+    # 从 src/version.ts 的 VERSION 常量中提取（唯一数据源）
+    version=$(grep -o "export const VERSION = '[0-9]\+\.[0-9]\+\.[0-9]\+'" src/version.ts | head -1 | sed "s/export const VERSION = '//;s/'//")
 
     echo "$version"
 }
@@ -56,9 +56,9 @@ update_file_version() {
 
     # 根据文件类型使用不同的更新策略
     case "$file" in
-        "server.ts")
+        "src/version.ts")
             # 更新 TypeScript 文件中的 VERSION 常量（单一数据源）
-            sed -i "s/const VERSION = '[0-9]\+\.[0-9]\+\.[0-9]\+'/const VERSION = '$new_version'/g" "$file"
+            sed -i "s/export const VERSION = '[0-9]\+\.[0-9]\+\.[0-9]\+'/export const VERSION = '$new_version'/g" "$file"
             ;;
         "package.json"|"deno.json")
             # 更新 JSON 文件中的版本号
@@ -123,7 +123,7 @@ main() {
     
     # 更新各个文件
     local files=(
-        "server.ts"
+        "src/version.ts"
         "deploy.sh"
         "diagnose.sh"
         "test-stats.sh"

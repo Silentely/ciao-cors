@@ -180,7 +180,7 @@ main() {
         print_status "info" "💡 提示:"
         echo "  - 可以通过管理API查看详细统计: $stats_url"
         echo "  - 统计数据会实时更新，反映所有代理请求"
-        echo "  - 如需重置统计数据，访问: http://localhost:$port/_api/reset-stats$([ -n "$api_key" ] && echo "?key=$api_key")"
+        echo "  - 如需重置统计数据，发送 POST 请求: curl -X POST http://localhost:$port/_api/reset-stats$([ -n "$api_key" ] && echo "?key=$api_key")"
         
     else
         print_status "error" "无法获取统计数据"

@@ -217,7 +217,7 @@ ALLOW_CREDENTIALS=true
 ## 🧭 启动入口说明
 
 - **Docker / Docker Compose / 本地开发**：入口为 `main.ts`（`deno task start` 同样使用它），由它调用 `server.ts` 导出的 `startServer()`。
-- **Deno Deploy 与单文件部署**：继续使用 `server.ts`。它保留默认 `{ fetch }` 导出用于托管运行时，同时保留 `import.meta.main` 自启动逻辑，因此 `deno run --allow-net --allow-env server.ts` 与 `deploy.sh` 的单文件安装/升级方式保持不变。直接运行 `server.ts` 时，Deno 可能打印 `did you mean to run "deno serve"?` 的提示信息；该提示不影响运行，如需无提示启动请改用 `main.ts`。
+- **Deno Deploy 与原生启动**：继续使用 `server.ts` 作为入口（内部导入 `src/` 模块）。它保留默认 `{ fetch }` 导出用于托管运行时，同时保留 `import.meta.main` 自启动逻辑。直接运行 `server.ts` 时，Deno 可能打印 `did you mean to run "deno serve"?` 的提示信息；该提示不影响运行，如需无提示启动请改用 `main.ts`。
 
 ---
 
@@ -241,10 +241,15 @@ curl -H "Authorization: Bearer your-secret-key" \
 - **性能统计**：`GET /_api/stats`（查看请求数、耗时与缓存占用）
 - **实时性能**：`GET /_api/performance`（查看每分钟请求数、错误率与热门目标）
 - **运行版本**：`GET /_api/version`
-- **在线重载配置**：`GET /_api/reload-config`（支持 `SIGHUP` 触发），重新读取进程环境。修改 systemd 的配置文件后需重启服务。
-- **重置统计**：`GET /_api/reset-stats`
-- **清理内存缓存**：`GET /_api/clear-cache`
+- **在线重载配置**：`POST /_api/reload-config`（支持 `SIGHUP` 触发），重新读取进程环境。修改 systemd 的配置文件后需重启服务。
+- **重置统计**：`POST /_api/reset-stats`
+- **清理内存缓存**：`POST /_api/clear-cache`
 - **查看脱敏配置**：`GET /_api/config`
+
+> 📌 **升级与兼容性提示**：
+> - 管理写接口 `/_api/reload-config`、`/_api/reset-stats`、`/_api/clear-cache` 已强制要求使用 `POST`（`GET` 将返回 `405 Method Not Allowed`），请同步更新外部监控或自动化脚本。
+> - 代理错误状态码已按语义规范化：重定向被安全策略拦截返回 `403`，上游连接失败或重定向过多返回 `502`，上游超时返回 `504`。
+> - 代码已模块化拆分为 `server.ts` + `src/`；Docker 镜像、Deno Deploy 与新版 `deploy.sh`（自动拉取仓库归档同步 `src/`）均已适配。
 
 ---
 
