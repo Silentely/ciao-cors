@@ -1,264 +1,235 @@
 # CIAO-CORS
 
-高性能、开箱即用的跨平台 CORS 跨域代理服务。支持标准 **Docker 容器**、**Docker Compose**、各类主流云平台容器与 Serverless 环境、**Deno Deploy** 以及普通 **Linux VPS** 部署。
+高性能、轻量、开箱即用的跨平台 CORS 跨域代理服务，使用 **Rust 原生实现**（axum + tokio + reqwest + rustls + hickory-resolver）。
+支持标准 **Docker 容器**、**Docker Compose**、各类容器平台、**Linux VPS 原生二进制/systemd** 以及直接从 Rust 源码构建运行。
 
 > 💖 **致谢与鸣谢**：
-> 本项目基于 **[bestZwei/ciao-cors](https://github.com/bestZwei/ciao-cors)** 进行全方位升级，在保留原项目完备功能的基础上，进行了**生产级 Docker 容器化重构**、**轻量低内存专项优化**与**全链路安全加固**。
+> 本项目基于 **[bestZwei/ciao-cors](https://github.com/bestZwei/ciao-cors)** 进行全方位升级，在保留原项目完备功能的基础上，完成了 **Rust 原生架构重构**、**安全加固**、**流式转发与低内存专项优化**。
 > 感谢 **[DreamCloud](https://whmcs.as211392.com)** 为原项目提供的服务器与高防演示支持。
+>
+> 📌 迁移说明：自 3.0.0 起已彻底移除 Deno / Deno Deploy 运行时与兼容入口，Deno Deploy 不再受支持。
 
 ---
 
-## ✨ 本项目核心增强与特性
+## ✨ 核心特性
 
-相比原版，本项目针对生产环境（特别是低成本云容器与 Serverless 环境）进行了深度打磨：
-
-- 🐳 **生产级 Docker 容器化**：基于官方 Deno 2 稳定版镜像，非 root 安全用户运行，内置零外部网络依赖的健康检查探针（`/health`），多架构（`linux/amd64` 与 `linux/arm64`）自动发布。
-- 🚀 **超轻量低内存适配**：专为低内存规格调优（`RESOURCE_PROFILE=low-memory`），即使在 128MB 极低配环境下实测常驻内存也仅需 16~21 MB，运行稳定不 OOM。
-- 📦 **双重有界 LRU 缓存**：同时限制最大条目数与内存总字节数。采用旁路 Tap 采集，彻底杜绝原有 `Response.clone()` 带来的内存无界膨胀；自动隔离 Authorization 与 Set-Cookie，防跨用户缓存污染。
-- 🛡️ **严格 SSRF 深度防御**：完整拦截 IPv4、IPv6、IPv4-mapped IPv6、NAT64、6to4、链路本地及保留网段；精准阻断云厂商内部元数据（`169.254.169.254`、`169.254.42.42` 等）；DNS 解析坚持 fail-closed 策略（解析失败立即拦截，杜绝绕过）。
-- ⚡ **流式防打爆与精准并发控制**：超大 chunked 上传实时按块统计，超限立即中断并返回 413；并发计数与流生命周期（SSE、长连接）强绑定，彻底解决计数漂移。
-- 🔑 **独立代理访问鉴权**：新增可选的 `PROXY_API_KEY`（支持 `X-Proxy-Key`、`Proxy-Authorization` 或 `?proxy_key=`，鉴权参数不会转发给上游），不污染客户端发向上游的真实 `Authorization` 请求头，浏览器 OPTIONS 预检自动友好放行。
+- 🦀 **纯 Rust 原生单体服务**：单个可执行文件、单进程、异步非阻塞 I/O；无 Deno/Node.js/Python 等额外运行时依赖。
+- 🛡️ **严格 SSRF 与 DNS 重绑定防护**：使用 hickory-resolver 解析 A/AAAA 全量候选地址，所有候选必须通过私网/保留地址校验；自定义 reqwest 解析器把**已校验地址钉到连接层**，避免二次解析；DNS 失败 fail-closed。
+- 🔐 **TLS 安全**：基于 rustls 与系统平台根证书，保持原始 Host 头、SNI 与证书/主机名校验，不提供关闭校验的开关。
+- 🌊 **真正的流式转发与背压**：上游响应逐块转发；慢客户端通过背压自然约束上游读取；无无界缓冲/队列；客户端断开立即取消上游并释放并发许可。
+- ⏱️ **精确超时语义**：`TIMEOUT` 只限制等待上游响应头（含重定向尝试，不是 SSE 全生命周期）；`BODY_IDLE_TIMEOUT` 只计算普通响应等待下一数据块的空闲时间，SSE / NDJSON / multipart 流式响应例外。
+- 🔁 **手动重定向与安全重试**：逐跳重新执行 URL/关键字/SSRF/DNS/域名/豁免校验；跨 Origin 剥离凭据；303/302+POST 方法转换；307/308 重放已校验请求体；仅幂等请求（含 `Idempotency-Key`）最多重试 2 次（100ms/300ms）。
+- 📦 **双重有界 LRU 缓存**：同时限制条目数、总字节数、单条字节数与 TTL；Header/元数据计入内存预算；在途流式采集共享 2x 字节预算；Authorization/Cookie/no-cache/Set-Cookie/Vary:* /流式响应不入缓存；热重载/清理隔离旧实例。
+- 🧮 **全局请求体内存预算**：在单请求 `MAX_BODY_SIZE` 之外提供 `TOTAL_BODY_BUDGET_BYTES` 全局在途预算（RAII 释放），防止并发大请求体 OOM。
+- 🧹 **脱敏日志**：日志与日志 Webhook 自动脱敏敏感查询参数（大小写不敏感、编码分隔符、嵌套 `?url=`、路径模式编码目标、fragment 与错误消息中的敏感值/IP）与长 User-Agent token；畸形 URL fail-closed；DNS/重定向错误只返回通用原因，不泄露具体解析 IP 或解析器内部细节。
+- 🎛️ **热重载与优雅停机**：不可变运行时快照原子替换；管理 API 与 SIGHUP 支持重载；SIGINT/SIGTERM 排空活跃连接，30 秒超时或第二次信号会强制取消在途请求/响应流并回收并发许可、缓存预留等资源。
+- 🐳 **多阶段精简镜像**：Rust builder → Debian slim 非 root 运行镜像；内置零外部网络依赖的本地健康检查命令（`ciao-cors healthcheck`）。
 
 ---
 
 ## 🎯 怎么使用？
 
-服务部署完成后，您可以通过以下几种简单方式进行跨域请求：
-
 ### 1. 路径模式（推荐）
-在您的代理服务地址后直接拼接目标完整 URL：
+
 ```text
 https://your-proxy-domain.com/https://httpbin.org/get
-```
-或者简写为：
-```text
 https://your-proxy-domain.com/httpbin.org/get
 ```
 
 ### 2. 查询参数模式
-通过 `?url=` 参数传递目标地址：
+
 ```text
 https://your-proxy-domain.com/?url=https://httpbin.org/get
 ```
 
-### 3. 前端 JavaScript 使用示例
-前端 `fetch` 示例（浏览器会自动携带 `Origin` 头部）：
+### 3. 前端 JavaScript 示例
+
 ```javascript
-// GET 请求
 fetch('https://your-proxy-domain.com/https://api.github.com/users/octocat')
   .then(res => res.json())
   .then(data => console.log(data));
 
-// POST 请求
 fetch('https://your-proxy-domain.com/https://httpbin.org/post', {
   method: 'POST',
-  headers: {
-    'Content-Type': 'application/json'
-  },
+  headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({ message: 'Hello from CIAO-CORS' })
-})
-  .then(res => res.json())
-  .then(data => console.log(data));
+});
 ```
 
-### 4. 携带代理访问密钥（若配置了 PROXY_API_KEY）
+### 4. 携带代理访问密钥（若配置了 `PROXY_API_KEY`）
+
 ```bash
 curl -H "X-Proxy-Key: your-proxy-key" \
      -H "Origin: https://my-app.com" \
      "https://your-proxy-domain.com/https://httpbin.org/get"
 ```
 
+也支持 `Proxy-Authorization: Bearer <key>` 与 `?proxy_key=<key>`；当查询参数密钥匹配时，该参数会从转发给上游的目标 URL 中剥离。
+
 ---
 
-## 🚀 快速上手部署
+## 🚀 部署方式
 
-### 方案 A：Docker 快速启动（推荐）
+### 方案 A：Docker 快速启动
 
-#### 1. 单命令启动
 ```bash
 # 标准启动（默认 3000 端口）
-docker run -d \
-  --name ciao-cors \
-  -p 3000:3000 \
+docker run -d --name ciao-cors -p 3000:3000 \
   ghcr.io/silentely/ciao-cors:latest
 
-# 低内存模式启动（限制 128MB 内存，适合低配 VPS）
-docker run -d \
-  --name ciao-cors \
-  --memory=128m \
-  -e RESOURCE_PROFILE=low-memory \
-  -p 3000:3000 \
+# 低内存模式（建议 128MB 限制）
+docker run -d --name ciao-cors --memory=128m \
+  -e RESOURCE_PROFILE=low-memory -p 3000:3000 \
   ghcr.io/silentely/ciao-cors:latest
 ```
 
-#### 2. Docker Compose 启动
-使用项目自带的 [`compose.yaml`](compose.yaml)：
+容器默认非 root 运行，健康检查由镜像内二进制本地执行 `/health`，不依赖外部网络。
+
+### 方案 B：Docker Compose
+
 ```bash
 docker compose up -d
 ```
 
----
+`compose.yaml` 提供 standard（默认 `ciao-cors`，256MB 示例）与 low-memory（`--profile low-memory`，128MB 示例）配置。
 
-### 方案 B：云容器 / Serverless 部署
+### 方案 C：Linux VPS 原生部署 / systemd
 
-直接使用公开 GHCR 镜像部署到任意支持容器的云平台：
-- **镜像地址 (Image)**：`ghcr.io/silentely/ciao-cors:latest`（多架构）。也可使用 `amd64`（main 分支的 amd64 专用标签）、`sha-<短提交号>` 与 `sha-<短提交号>-amd64` 追踪具体构建；打 Git Tag 后会额外发布 SemVer 版本标签（如 `2.0.0`、`2.0`、`2`，以及对应的 `2.0.0-amd64`）。
-- **端口 (Port)**：`3000`
-- **健康检查 (Health Check)**：`/health`
-- **环境变量 (可选)**：低配容器推荐设置 `RESOURCE_PROFILE=low-memory`
-
-
----
-
-### 方案 C：Deno Deploy 一键部署
-
-1. Fork 本项目到您的 GitHub 账号。
-2. 登录 [Deno Deploy 控制台](https://dash.deno.com)，创建新项目。
-3. 关联您的 GitHub 仓库，入口文件选择 `src/deploy.ts`。已有项目请同步更新入口。
-4. 在项目设置中按需添加环境变量（如 `PROXY_API_KEY`、`RESOURCE_PROFILE` 等），保存后几秒内自动上线全球 CDN！
-
----
-
-### 方案 D：普通 Linux VPS 原生部署
-
-项目保留了原有的一键安装脚本，支持系统服务与自动配置：
 ```bash
 sudo ./deploy.sh
 ```
 
+脚本支持安装、更新、配置、启动、停止、重启、状态、日志、systemd 管理、备份、健康检查、诊断、卸载与更新失败回滚。更新时：
+- 优先从 GitHub Release 下载对应架构二进制并校验 `SHA256SUMS`；
+- 正式发布产物不可用时，可在具备 Rust 工具链的机器上从源码构建；
+- 保留 `/opt/ciao-cors`、服务名 `ciao-cors`、配置 `/etc/ciao-cors/config.env` 与既有配置/凭据；
+- 检测到旧版 Deno 部署时会提示迁移，未经确认不会删除用户 systemd 配置或凭据。
+
+### 方案 D：从源码构建运行
+
+```bash
+# 需要 Rust 1.99.0（或符合 rust-toolchain.toml）
+cargo build --release --locked
+PORT=3000 HOST=0.0.0.0 ./target/release/ciao-cors
+
+# 本地健康检查命令（用于容器/探针）
+PORT=3000 ./target/release/ciao-cors healthcheck
+```
+
 ---
 
-## ⚙️ 常用环境变量说明
+## ⚙️ 环境变量说明
 
-所有参数均有合理的默认值，零配置即可直接运行。
+所有参数均有默认值，零配置即可启动。`RESOURCE_PROFILE=low-memory`（或 `low`）切换低内存预设，任何变量都可单独覆盖。
+支持逗号分隔或 JSON 字符串数组形式；数值解析与 JavaScript `parseInt` 语义一致（支持 `0x` 十六进制、非法值回退默认并告警、超大正值饱和）。
 
-| 环境变量名 | 默认值 | 简要说明 |
-|---|---|---|
-| `PORT` | `3000` | 服务监听端口（各云平台通常会自动注入） |
-| `RESOURCE_PROFILE` | `standard` | **资源配置模式**。低配容器/VPS 请设为 `low-memory` |
-| `PROXY_API_KEY` | *(未设置)* | **代理使用密钥**。配置后客户端必须携带此密钥才允许代理 |
-| `API_KEY` | *(未设置)* | **管理接口密钥**。保护 `/_api/stats`、`/_api/config` 等运维接口 |
-| `ENABLE_MANAGEMENT_API` | `true` | 是否启用 `/_api/*` 管理接口。设为 `false` 可完全关闭 |
-| `MAX_BODY_SIZE` | `10485760`（低内存 `1048576`） | 请求体大小上限，单位为字节 |
-| `ENABLE_CACHE` | `true` | 是否启用内置 GET 响应缓存 |
-| `MAX_CACHE_BYTES` | `33554432`（低内存 `8388608`） | 已入库缓存字节上限；在途写入另有同额共享预算（含拼接预留） |
-| `MAX_CACHE_ENTRIES` | `1000`（低内存 `32`） | 缓存条目数上限 |
-| `CACHE_TTL` | `60000`（低内存 `15000`） | 缓存有效期（毫秒） |
-| `MAX_CACHE_ENTRY_BYTES` | `2097152`（低内存 `262144`） | 单条缓存响应的最大字节数 |
-| `FORWARD_SET_COOKIE` | `false` | 是否把上游 `Set-Cookie` 透传给客户端 |
-| `DROP_HEADERS` | *(未设置)* | 转发上游前额外剥离的请求头（逗号分隔） |
-| `TIMEOUT` | `30000` | 每次尝试等待上游响应头的超时（毫秒），含重定向。响应体按流转发，SSE 和下载可持续超过该时间。 |
-| `BODY_IDLE_TIMEOUT` | `0`（关闭） | 普通响应等候上游下一块数据的最长时间（毫秒）。下游背压不计时，SSE、NDJSON 和 multipart 流式响应除外。 |
-| `REQUIRE_HEADERS` | `true` | 是否要求客户端携带 `Origin` 或 `X-Requested-With` 头部 |
-| `REQUIRE_HEADERS_EXEMPT_DOMAINS` | *(未设置)* | **请求头豁免目标域名**（精确匹配，逗号分隔或 JSON 数组），仅跳过上述 `Origin` / `X-Requested-With` 校验 |
-| `REMOVE_ORIGIN_HEADER` | `false` | 转发上游时是否去除 Origin 头（防目标网站防盗链拦截） |
-| `ENABLE_KEYWORD_BLOCK` | `true` | 是否拦截常见流媒体切片及高频滥用链接（如 `.m3u8`, `.ts` 等） |
-| `ALLOWED_DOMAINS` | *(未设置)* | 允许代理的目标域名白名单（逗号分隔，如 `api.github.com,httpbin.org`） |
-| `BLOCKED_DOMAINS` | *(未设置)* | 禁止代理的目标域名黑名单（逗号分隔） |
-| `ALLOWED_ORIGINS` | *(未设置)* | 允许访问本代理的前端 Origin 域名（支持 `*` 或特定域名） |
-| `ALLOW_CREDENTIALS` | `false` | **CORS 凭证模式**。仅在 `ALLOWED_ORIGINS` 为显式域名列表时生效，用于 `credentials: include` |
-| `TRUSTED_PROXIES` | *(未设置)* | 受信的反向代理 IP/CIDR 列表（用于准确获取客户端真实 IP） |
+| 环境变量 | 默认值（standard） | low-memory | 说明 |
+|---|---|---|---|
+| `PORT` | `3000` | 同左 | 监听端口（1–65535） |
+| `HOST` | `0.0.0.0` | 同左 | 监听地址 |
+| `RESOURCE_PROFILE` | `standard` | — | `standard` / `low-memory` |
+| `RATE_LIMIT` | `2500` | `500` | 每 IP 每窗口请求上限 |
+| `RATE_LIMIT_WINDOW` | `60000` | 同左 | 限流窗口（毫秒） |
+| `CONCURRENT_LIMIT` | `10` | `4` | 单 IP 并发许可上限 |
+| `TOTAL_CONCURRENT_LIMIT` | `1000` | `16` | 全局并发许可上限 |
+| `MAX_BODY_SIZE` | `10485760`（10 MiB） | `1048576`（1 MiB） | 单请求体字节上限 |
+| `TOTAL_BODY_BUDGET_BYTES` | `67108864`（64 MiB） | `8388608`（8 MiB） | 全局在途请求体预算；`0` 表示不限制（兼容旧行为）。与 `MAX_BODY_SIZE` 配合防止并发大请求体 OOM；超预算返回 `503` + `Retry-After` |
+| `MAX_URL_LENGTH` | `2048` | 同左 | 目标 URL 长度上限 |
+| `TIMEOUT` | `30000` | 同左 | 等待上游响应头超时（毫秒，含重定向尝试；非 SSE 全生命周期） |
+| `BODY_IDLE_TIMEOUT` | `0` | 同左 | 普通响应等待下一数据块的空闲超时（毫秒）；`0` 关闭；SSE/NDJSON/multipart 例外 |
+| `API_KEY` | *(未设置)* | — | 管理 API 密钥（`Authorization: Bearer` 或 `?key=`） |
+| `PROXY_API_KEY` | *(未设置)* | — | 代理访问密钥（`X-Proxy-Key` / `Proxy-Authorization` / `?proxy_key=`） |
+| `TRUSTED_PROXIES` | *(未设置)* | — | 可信反向代理 IP/CIDR（仅对可信对端信任转发头） |
+| `ALLOWED_DOMAINS` | *(未设置)* | — | 允许代理的目标域名白名单（含子域） |
+| `BLOCKED_DOMAINS` | *(未设置)* | — | 禁止代理的目标域名黑名单 |
+| `BLOCKED_IPS` | *(未设置)* | — | 客户端 IP/CIDR 黑名单 |
+| `ALLOWED_ORIGINS` | *(未设置)* | — | 允许访问的来源 Origin 白名单（支持 `*`） |
+| `ALLOW_CREDENTIALS` | `false` | — | CORS 凭证模式；仅在 `ALLOWED_ORIGINS` 为显式域名列表时生效 |
+| `REQUIRE_HEADERS` | `true` | — | 要求请求携带 `Origin` 或 `X-Requested-With` |
+| `REQUIRE_HEADERS_EXEMPT_DOMAINS` | *(未设置)* | — | 跳过上述头部校验的目标域名（精确匹配，不隐式包含子域） |
+| `REMOVE_ORIGIN_HEADER` | `false` | — | 转发上游前移除 `Origin` |
+| `DROP_ORIGIN_HEADER` | `false` | — | `REMOVE_ORIGIN_HEADER` 旧别名 |
+| `ENABLE_KEYWORD_BLOCK` | `true` | — | 启用关键字拦截 |
+| `BLOCKED_KEYWORDS` | `.m3u8,.ts,.m4s,.mpd,.acc,googlevideo.com,photocall.tv,liveradio.ie` | 同左 | URL 关键字黑名单（大小写不敏感，多轮解码检查） |
+| `BLOCK_KEYWORDS` | — | — | `BLOCKED_KEYWORDS` 别名 |
+| `ENABLE_CACHE` | `true` | — | 启用 GET 响应缓存 |
+| `MAX_CACHE_ENTRIES` | `1000` | `32` | 缓存条目上限 |
+| `MAX_CACHE_BYTES` | `33554432`（32 MiB） | `8388608`（8 MiB） | 缓存总字节预算（含元数据；在途采集另占同额共享预算） |
+| `MAX_CACHE_ENTRY_BYTES` | `2097152`（2 MiB） | `262144`（256 KiB） | 单条缓存上限 |
+| `CACHE_TTL` | `60000` | `15000` | 缓存有效期（毫秒） |
+| `DROP_HEADERS` | *(未设置)* | — | 发往上游前额外剥离的请求头 |
+| `FORWARD_SET_COOKIE` | `false` | — | 是否透传上游 `Set-Cookie` |
+| `ENABLE_MANAGEMENT_API` | `true` | — | 是否启用 `/_api/*` |
+| `ENABLE_STATS` | `true` | — | 是否启用统计 |
+| `ENABLE_LOGGING` | `true` | — | 是否输出控制台日志 |
+| `LOG_WEBHOOK` | *(未设置)* | — | 日志 Webhook 地址（5 秒超时、有界缓冲、脱敏） |
 
 ---
 
 ## 🔐 请求头豁免与原生客户端兼容
 
-默认情况下，代理要求请求携带 `Origin` 或 `X-Requested-With`，以拦截纯浏览器场景之外的滥用。浏览器会自动携带 `Origin`，但命令行工具、桌面/移动原生客户端和标准 API SDK 通常不会，可能因此收到 `403`。
-
-通过 `REQUIRE_HEADERS_EXEMPT_DOMAINS` 可只针对指定目标域名跳过这一项校验：
+默认要求携带 `Origin` 或 `X-Requested-With`。命令行/原生客户端可通过 `REQUIRE_HEADERS_EXEMPT_DOMAINS` 针对指定目标域名跳过该头部校验：
 
 ```env
 REQUIRE_HEADERS=true
 REQUIRE_HEADERS_EXEMPT_DOMAINS=api.example.com,translate.example.org
+# 或 JSON 数组：
+# REQUIRE_HEADERS_EXEMPT_DOMAINS=["api.example.com","translate.example.org"]
 ```
 
-也支持 JSON 数组写法：
-
-```env
-REQUIRE_HEADERS_EXEMPT_DOMAINS=["api.example.com","translate.example.org"]
-```
-
-豁免后，标准 HTTP 客户端即可直接使用代理：
-
-```bash
-# 无 Origin / X-Requested-With，携带上游 Bearer 凭证
-curl -X POST "https://your-proxy-domain.com/api.example.com/v1/chat/completions" \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer your-upstream-token" \
-  -d '{"model":"your-model","messages":[{"role":"user","content":"hello"}]}'
-```
-
-**匹配规则与安全边界：**
-
-- 使用规范化后的目标 URL 主机名做**精确匹配**，大小写、末尾根点（`api.example.com.`）自动归一；不会隐式豁免子域名。
-- 不支持通配符、路径、端口或协议前缀；非法条目会在启动日志中被忽略。国际化域名按 punycode 比较。
-- 豁免仅作用于 `Origin` / `X-Requested-With` 这一项校验。`PROXY_API_KEY`、`API_KEY`、`ALLOWED_DOMAINS`、`BLOCKED_DOMAINS`、`ALLOWED_ORIGINS`、`BLOCKED_IPS`、SSRF/DNS 校验、关键字拦截、限流、并发限制、请求体大小限制与缓存策略全部照常生效。
-- 依靠豁免进入代理的无头部请求，若上游返回重定向，重定向目标必须同样在豁免名单内；否则请求会被拦截，防止借豁免域名跳转到非豁免域名绕过校验。
-- 目标域名白名单（`ALLOWED_DOMAINS`）与请求头豁免名单用途不同：前者限制“能代理谁”，后者只决定“是否需要浏览器特征头部”。
+- 规范化目标主机名后精确匹配（忽略大小写与末尾根点），不隐式豁免子域名。
+- 豁免仅作用于 `Origin`/`X-Requested-With` 校验；代理密钥、域名黑白名单、SSRF/DNS、关键字、限流、并发、请求体与缓存策略全部照常生效。
+- 依靠豁免进入的请求若重定向到非豁免域名，会被重定向安全复检拦截。
 
 ---
 
 ## 🍪 CORS 凭证模式
-
-默认情况下代理返回 `Access-Control-Allow-Origin: *`，适用于无需 Cookie 的普通跨域请求。若前端需要 `fetch(url, { credentials: 'include' })`，可显式开启凭证模式：
 
 ```env
 ALLOWED_ORIGINS=https://app.example.com,https://admin.example.com
 ALLOW_CREDENTIALS=true
 ```
 
-- 凭证模式仅在 `ALLOWED_ORIGINS` 为**显式域名列表**时生效；未配置或仅为 `*` 时会自动关闭并在启动日志中提示，避免浏览器拒绝的 `*` + `Access-Control-Allow-Credentials: true` 组合。
-- 只有列表内的 Origin 才会收到 `Access-Control-Allow-Origin: <该 Origin>` 与 `Access-Control-Allow-Credentials: true`，不会反射任意来源。
-- `OPTIONS` 预检与实际请求使用同一套策略；凭证模式下 `Access-Control-Expose-Headers` 会改为显式列表。
-- 上游响应自带的 `Access-Control-*` 头不会透传，CORS 策略始终由本代理按当前配置重建。
-- 原生 HTTP 客户端与不使用凭证的浏览器请求不受影响。
-
----
-
-## 🧭 启动入口说明
-
-- **Docker / Docker Compose / 本地开发**：入口为 `main.ts`（`deno task start` 同样使用它），由它调用 `server.ts` 导出的 `startServer()`。
-- **本地开发与校验**：使用 Deno 2.9.6，与 Docker 和 CI 一致。
-- **Deno Deploy**：入口为 `src/deploy.ts`，由托管运行时统一监听 HTTP 端口。本地可用 `deno serve --allow-net --allow-env src/deploy.ts` 验证。
-- **原生启动与 systemd**：`server.ts` 仍支持通过 `deno run` 直接启动。若 Deno 提示使用 `deno serve`，原生启动可改用 `main.ts` 避免该提示。
+- 凭证模式仅在 `ALLOWED_ORIGINS` 为显式非通配列表时生效；未配置或包含 `*` 时自动关闭并告警。
+- 仅白名单内 Origin 返回该 Origin 与 `Access-Control-Allow-Credentials: true`，并合并 `Vary: Origin`。
+- 上游响应自带的 `Access-Control-*` 一律剥离，CORS 策略始终由本代理按当前配置重建；缓存命中同样按当前请求 Origin 重建。
 
 ---
 
 ## 🛠️ 管理与运维 API
 
-管理接口使用 `API_KEY` 保护，支持两种携带方式：
+使用 `API_KEY` 保护（`Authorization: Bearer <key>` 或 `?key=<key>`）：
+
+- `GET /health`、`GET /_health`：公开健康检查（不要求鉴权/限流/并发）
+- `GET /_api/health`：运行状态与内存（Linux 进程 RSS / cgroup 内存；不支持项显式返回 `null`）
+- `GET /_api/stats`：请求统计、限流、并发、缓存占用（真实运行时状态）
+- `GET /_api/performance`：每分钟请求数、平均耗时、错误率、热门目标
+- `GET /_api/version`：版本与 Rust 运行时信息
+- `GET /_api/config`：脱敏配置（`apiKey`/`proxyApiKey`/`logWebhook` 显示为 `***`）
+- `POST /_api/reload-config`：重读**当前进程环境变量**并原子热重载配置（`GET` 返回 405）
+- `POST /_api/reset-stats`：重置统计（`GET` 返回 405）
+- `POST /_api/clear-cache`：清理响应缓存（`GET` 返回 405）
+
+> ⚠️ 若未设置 `API_KEY`，`/_api/*` 默认对外开放并输出启动警告；生产环境请设置 `API_KEY` 或 `ENABLE_MANAGEMENT_API=false`。
+> 📌 重载只读取当前进程自身的环境变量：外部修改 shell/systemd 环境文件不会自动注入运行中的进程，需重启服务。`SIGHUP` 与 `POST /_api/reload-config` 语义相同。
+
+---
+
+## 🧪 开发与验证
 
 ```bash
-# 查询参数
-curl "https://your-proxy-domain.com/_api/stats?key=your-secret-key"
-# Authorization: Bearer
-curl -H "Authorization: Bearer your-secret-key" \
-     "https://your-proxy-domain.com/_api/stats"
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --all-targets --locked
+cargo build --release --locked
 ```
 
-> ⚠️ 若未设置 `API_KEY`，`/_api/*` 默认对外开放（启动日志会给出警告）。生产环境请务必设置 `API_KEY`，或通过 `ENABLE_MANAGEMENT_API=false` 完全关闭管理接口。
-
-可用接口：
-
-- **健康状态**：`GET /_api/health`（查看服务状态与内存 RSS）
-- **性能统计**：`GET /_api/stats`（查看请求数、耗时与缓存占用）
-- **实时性能**：`GET /_api/performance`（查看每分钟请求数、错误率与热门目标）
-- **运行版本**：`GET /_api/version`
-- **在线重载配置**：`POST /_api/reload-config`（支持 `SIGHUP` 触发），重新读取进程环境。修改 systemd 的配置文件后需重启服务。
-- **重置统计**：`POST /_api/reset-stats`
-- **清理内存缓存**：`POST /_api/clear-cache`
-- **查看脱敏配置**：`GET /_api/config`
-
-> 📌 **升级与兼容性提示**：
-> - 管理写接口 `/_api/reload-config`、`/_api/reset-stats`、`/_api/clear-cache` 已强制要求使用 `POST`（`GET` 将返回 `405 Method Not Allowed`），请同步更新外部监控或自动化脚本。
-> - 代理错误状态码已按语义规范化：重定向被安全策略拦截返回 `403`，上游连接失败或重定向过多返回 `502`，上游超时返回 `504`。
-> - 从 1.x 升级的原生或 systemd 安装需同时更新 `server.ts` 和 `src/`。使用新版 `deploy.sh` 菜单更新时，脚本会验证完整源码，并在替换或启动失败时尝试恢复本次升级前的源码。
-> - 代理在转发前按 `MAX_BODY_SIZE` 校验并缓冲整个请求体，超限返回 `413`。保留原方法的重定向会重放已经校验的请求体。
-> - 已配置的 `ALLOWED_DOMAINS` 如果在规范化后没有可用条目，启动或重载会报告配置错误。
+测试全部使用本地回环模拟上游与注入式 DNS/传输，不依赖公网服务；覆盖代理转发、状态码保真、Header 过滤/CORS 重建、gzip/br 透传、重定向/重试、流式 SSE/NDJSON/multipart、慢客户端背压、客户端断开、超时、请求体限制与全局预算、DNS 钉住/重绑定、缓存与热重载隔离、管理 API、日志脱敏等。
 
 ---
 
 ## 📄 镜像发布与开源协议
 
-- **容器镜像仓库**：`ghcr.io/silentely/ciao-cors`
-- **开源许可证**：本项目采用 [Anti-Capitalist Software License](LICENSE)。
+- **容器镜像仓库**：`ghcr.io/silentely/ciao-cors`（`linux/amd64` 与 `linux/arm64`）
+- **开源许可证**：本项目采用 [Anti-Capitalist Software License](LICENSE)
+- 保留原项目版权与上游归属声明。

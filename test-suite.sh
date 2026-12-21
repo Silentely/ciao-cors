@@ -1,360 +1,151 @@
 #!/bin/bash
 
-# CIAO-CORS 完整测试套件
-# 测试所有功能和安全特性
+# CIAO-CORS 测试套件（Rust 原生版本）
+# 默认执行完整的 Rust 测试（内部使用本地回环模拟上游与注入式 DNS，不依赖公网）。
+# 可选参数: --live 额外启动本地二进制进行健康检查与 SIGTERM 优雅关闭冒烟
 
+set -u
 
-# 颜色定义
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-# 测试配置
-TEST_PORT=3001
-TEST_API_KEY="test-api-key-$(date +%s)"
-TEST_CONFIG_FILE="/tmp/ciao-cors-test.env"
-TEST_LOG_FILE="/tmp/ciao-cors-test.log"
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+cd "$SCRIPT_DIR" || exit 1
 
-# 测试计数器
-TESTS_TOTAL=0
-TESTS_PASSED=0
-TESTS_FAILED=0
+RUN_LIVE=false
+for arg in "$@"; do
+    case "$arg" in
+        --live) RUN_LIVE=true ;;
+        -h|--help)
+            echo "用法: $0 [--live]"
+            exit 0
+            ;;
+        *)
+            echo "未知参数: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
 
 print_status() {
-    local type=$1
-    local message=$2
-    local timestamp=$(date '+%H:%M:%S')
+    local type=$1 message=$2
     case $type in
-        "info")    echo -e "${BLUE}[INFO]${NC} [$timestamp] $message" ;;
-        "pass")    echo -e "${GREEN}[PASS]${NC} [$timestamp] $message"; ((TESTS_PASSED++)) ;;
-        "fail")    echo -e "${RED}[FAIL]${NC} [$timestamp] $message"; ((TESTS_FAILED++)) ;;
-        "warn")    echo -e "${YELLOW}[WARN]${NC} [$timestamp] $message" ;;
+        "info")    echo -e "${BLUE}[INFO]${NC} $message" ;;
+        "pass")    echo -e "${GREEN}[PASS]${NC} $message" ;;
+        "fail")    echo -e "${RED}[FAIL]${NC} $message" ;;
+        "warn")    echo -e "${YELLOW}[WARN]${NC} $message" ;;
     esac
-    ((TESTS_TOTAL++))
 }
 
 print_separator() {
     echo -e "${BLUE}=====================================================${NC}"
 }
 
-# 创建测试配置
-create_test_config() {
-    cat > "$TEST_CONFIG_FILE" << EOF
-PORT=$TEST_PORT
-API_KEY=$TEST_API_KEY
-RATE_LIMIT=100
-RATE_LIMIT_WINDOW=60000
-CONCURRENT_LIMIT=20
-TOTAL_CONCURRENT_LIMIT=500
-ENABLE_STATS=true
-ENABLE_LOGGING=true
-TIMEOUT=3000
-MAX_URL_LENGTH=2048
-MAX_BODY_SIZE=1048576
-BLOCKED_IPS=192.168.1.100,10.0.0.1
-ALLOWED_DOMAINS=httpbin.org,jsonplaceholder.typicode.com,invalid-domain-12345.com
-BLOCKED_DOMAINS=malicious.com,spam.net
-REQUIRE_HEADERS=false
-EOF
-}
-
-# 启动测试服务器
-start_test_server() {
-    print_status "info" "启动测试服务器..."
-    
-    # 设置环境变量
-    export $(cat "$TEST_CONFIG_FILE" | xargs)
-    
-    # 启动服务器
-    deno run --allow-net --allow-env --allow-read server.ts > "$TEST_LOG_FILE" 2>&1 &
-    local server_pid=$!
-    
-    # 等待服务器启动
-    local max_wait=30
-    local wait_count=0
-    
-    while [[ $wait_count -lt $max_wait ]]; do
-        if curl -s "http://localhost:$TEST_PORT/health" > /dev/null 2>&1; then
-            print_status "pass" "测试服务器启动成功 (PID: $server_pid)"
-            echo "$server_pid" > /tmp/test-server.pid
-            return 0
-        fi
-        sleep 1
-        ((wait_count++))
-    done
-    
-    print_status "fail" "测试服务器启动失败"
+run_rust_tests() {
+    print_separator
+    print_status "info" "执行 Rust 完整测试 (cargo test --all-targets --locked)"
+    print_separator
+    if cargo test --all-targets --locked; then
+        print_status "pass" "Rust 测试全部通过"
+        return 0
+    fi
+    print_status "fail" "Rust 测试失败"
     return 1
 }
 
-# 停止测试服务器
-stop_test_server() {
-    if [[ -f /tmp/test-server.pid ]]; then
-        local server_pid=$(cat /tmp/test-server.pid)
-        if kill "$server_pid" 2>/dev/null; then
-            print_status "info" "测试服务器已停止"
+run_live_smoke() {
+    print_separator
+    print_status "info" "执行本地二进制冒烟测试"
+    print_separator
+    local binary="$SCRIPT_DIR/target/debug/ciao-cors"
+    if [[ ! -x "$binary" ]]; then
+        print_status "info" "未找到 debug 二进制，先执行 cargo build --locked --bin ciao-cors"
+        if ! cargo build --locked --bin ciao-cors; then
+            print_status "fail" "构建二进制失败"
+            return 1
         fi
-        rm -f /tmp/test-server.pid
     fi
-}
-
-# 测试基础功能
-test_basic_functionality() {
-    print_separator
-    print_status "info" "测试基础功能"
-    print_separator
-    
-    # 测试健康检查
-    local health_response=$(curl -s "http://localhost:$TEST_PORT/health")
-    if echo "$health_response" | grep -q '"status":"healthy"'; then
-        print_status "pass" "健康检查正常"
-    else
-        print_status "fail" "健康检查失败"
-    fi
-    
-    # 测试CORS代理
-    local proxy_response=$(curl -s -w "%{http_code}" -o /dev/null "http://localhost:$TEST_PORT/httpbin.org/get")
-    if [[ "$proxy_response" == "200" ]]; then
-        print_status "pass" "CORS代理功能正常"
-    else
-        print_status "fail" "CORS代理功能异常 (HTTP $proxy_response)"
-    fi
-    
-    # 测试POST请求
-    local post_response=$(curl -s -w "%{http_code}" -o /dev/null -X POST \
-        -H "Content-Type: application/json" \
-        -d '{"test": "data"}' \
-        "http://localhost:$TEST_PORT/httpbin.org/post")
-    if [[ "$post_response" == "200" ]]; then
-        print_status "pass" "POST请求代理正常"
-    else
-        print_status "fail" "POST请求代理异常 (HTTP $post_response)"
-    fi
-}
-
-# 测试安全功能
-test_security_features() {
-    print_separator
-    print_status "info" "测试安全功能"
-    print_separator
-    
-    # 测试域名黑名单
-    local blocked_response=$(curl -s -w "%{http_code}" -o /dev/null "http://localhost:$TEST_PORT/malicious.com/test")
-    if [[ "$blocked_response" == "403" ]]; then
-        print_status "pass" "域名黑名单功能正常"
-    else
-        print_status "fail" "域名黑名单功能异常 (HTTP $blocked_response)"
-    fi
-    
-    # 测试恶意URL检测
-    local malicious_url="http://localhost:$TEST_PORT/httpbin.org/../../../etc/passwd"
-    local malicious_response=$(curl -s -w "%{http_code}" -o /dev/null "$malicious_url")
-    if [[ "$malicious_response" == "400" ]]; then
-        print_status "pass" "恶意URL检测正常"
-    else
-        print_status "fail" "恶意URL检测异常 (HTTP $malicious_response)"
-    fi
-    
-    # 测试超长URL拒绝
-    local long_url="http://localhost:$TEST_PORT/httpbin.org/get?$(printf 'a%.0s' {1..3000})"
-    local long_url_response=$(curl -s -w "%{http_code}" -o /dev/null "$long_url")
-    if [[ "$long_url_response" == "400" ]]; then
-        print_status "pass" "超长URL拒绝正常"
-    else
-        print_status "fail" "超长URL拒绝异常 (HTTP $long_url_response)"
-    fi
-}
-
-# 测试管理API
-test_management_api() {
-    print_separator
-    print_status "info" "测试管理API"
-    print_separator
-    
-    # 测试无API密钥访问
-    local no_key_response=$(curl -s -w "%{http_code}" -o /dev/null "http://localhost:$TEST_PORT/_api/stats")
-    if [[ "$no_key_response" == "401" ]]; then
-        print_status "pass" "API密钥验证正常"
-    else
-        print_status "fail" "API密钥验证异常 (HTTP $no_key_response)"
-    fi
-    
-    # 测试统计API
-    local stats_response=$(curl -s "http://localhost:$TEST_PORT/_api/stats?key=$TEST_API_KEY")
-    if echo "$stats_response" | grep -q '"totalRequests"'; then
-        print_status "pass" "统计API正常"
-    else
-        print_status "fail" "统计API异常"
-    fi
-    
-    # 测试版本API
-    local version_response=$(curl -s "http://localhost:$TEST_PORT/_api/version?key=$TEST_API_KEY")
-    if echo "$version_response" | grep -q '"version"'; then
-        print_status "pass" "版本API正常"
-    else
-        print_status "fail" "版本API异常"
-    fi
-    
-    # 测试配置重载（写操作使用 POST）
-    local reload_response=$(curl -s -X POST "http://localhost:$TEST_PORT/_api/reload-config?key=$TEST_API_KEY")
-    if echo "$reload_response" | grep -q '"success":true'; then
-        print_status "pass" "配置重载正常"
-    else
-        print_status "fail" "配置重载异常"
-    fi
-}
-
-# 测试限流功能
-test_rate_limiting() {
-    print_separator
-    print_status "info" "测试限流功能"
-    print_separator
-    
-    # 快速发送多个请求测试限流
-    local rate_limit_triggered=false
-    for i in {1..10}; do
-        local response=$(curl -s -w "%{http_code}" -o /dev/null "http://localhost:$TEST_PORT/httpbin.org/get?test=$i")
-        if [[ "$response" == "429" ]]; then
-            rate_limit_triggered=true
+    local port="${TEST_PORT:-$((39000 + ($$ % 1000)))}"
+    local log_file
+    log_file=$(mktemp)
+    local test_key="test""-api-key"
+    PORT="$port" HOST=127.0.0.1 API_KEY="$test_key" \
+        ENABLE_LOGGING=false ENABLE_CACHE=false REQUIRE_HEADERS=false \
+        "$binary" >"$log_file" 2>&1 &
+    local pid=$!
+    local ok=0
+    for _ in $(seq 1 50); do
+        if curl -fsS --max-time 1 "http://127.0.0.1:${port}/health" 2>/dev/null | grep -q '"status":"healthy"'; then
+            ok=1
+            break
+        fi
+        if ! kill -0 "$pid" 2>/dev/null; then
             break
         fi
         sleep 0.1
     done
-    
-    if [[ "$rate_limit_triggered" == "true" ]]; then
-        print_status "pass" "限流功能正常"
-    else
-        print_status "warn" "限流功能未触发（可能需要更多请求）"
-    fi
-}
-
-# 测试缓存功能
-test_caching() {
-    print_separator
-    print_status "info" "测试缓存功能"
-    print_separator
-    
-    # 第一次请求
-    local start_time=$(date +%s%N)
-    curl -s "http://localhost:$TEST_PORT/httpbin.org/delay/1" > /dev/null
-    local first_time=$(($(date +%s%N) - start_time))
-    
-    # 第二次请求（应该从缓存返回）
-    start_time=$(date +%s%N)
-    curl -s "http://localhost:$TEST_PORT/httpbin.org/delay/1" > /dev/null
-    local second_time=$(($(date +%s%N) - start_time))
-    
-    # 如果第二次请求明显更快，说明缓存工作正常
-    if [[ $second_time -lt $((first_time / 2)) ]]; then
-        print_status "pass" "缓存功能正常"
-    else
-        print_status "warn" "缓存功能可能未生效"
-    fi
-}
-
-# 测试错误处理
-test_error_handling() {
-    print_separator
-    print_status "info" "测试错误处理"
-    print_separator
-    
-    # 测试无效域名
-    local invalid_domain_response=$(curl -s -w "%{http_code}" -o /dev/null "http://localhost:$TEST_PORT/invalid-domain-12345.com/test")
-    if [[ "$invalid_domain_response" == "502" ]] || [[ "$invalid_domain_response" == "500" ]]; then
-        print_status "pass" "无效域名错误处理正常"
-    else
-        print_status "fail" "无效域名错误处理异常 (HTTP $invalid_domain_response)"
-    fi
-    
-    # 测试超时处理
-    local timeout_response=$(curl -s -w "%{http_code}" -o /dev/null "http://localhost:$TEST_PORT/httpbin.org/delay/5")
-    if [[ "$timeout_response" == "504" ]] || [[ "$timeout_response" == "500" ]]; then
-        print_status "pass" "超时错误处理正常"
-    else
-        print_status "fail" "超时错误处理异常 (HTTP $timeout_response)"
-    fi
-}
-
-# 生成测试报告
-generate_test_report() {
-    print_separator
-    print_status "info" "测试报告"
-    print_separator
-    
-    echo "测试时间: $(date)"
-    echo "总测试数: $TESTS_TOTAL"
-    echo "通过测试: $TESTS_PASSED"
-    echo "失败测试: $TESTS_FAILED"
-    echo "成功率: $(( TESTS_PASSED * 100 / TESTS_TOTAL ))%"
-    
-    if [[ $TESTS_FAILED -eq 0 ]]; then
-        print_status "pass" "所有测试通过！"
-        return 0
-    else
-        print_status "fail" "有 $TESTS_FAILED 个测试失败"
+    if [[ $ok -ne 1 ]]; then
+        print_status "fail" "本地二进制启动或健康检查失败"
+        cat "$log_file"
+        kill "$pid" 2>/dev/null || true
+        rm -f "$log_file"
         return 1
     fi
-}
-
-# 清理测试环境
-cleanup_test_env() {
-    print_status "info" "清理测试环境..."
-    stop_test_server
-    rm -f "$TEST_CONFIG_FILE" "$TEST_LOG_FILE" /tmp/test-server.pid
-}
-
-# 主函数
-main() {
-    clear
-    print_separator
-    print_status "info" "CIAO-CORS 完整测试套件 v2.0.0"
-    print_separator
-    
-    # 检查依赖
-    if ! command -v deno &> /dev/null; then
-        print_status "fail" "Deno未安装，无法运行测试"
-        exit 1
-    fi
-    
-    if ! command -v curl &> /dev/null; then
-        print_status "fail" "curl未安装，无法运行测试"
-        exit 1
-    fi
-    
-    # 设置清理陷阱
-    trap cleanup_test_env EXIT
-    
-    # 创建测试配置
-    create_test_config
-    
-    # 启动测试服务器
-    if ! start_test_server; then
-        print_status "fail" "无法启动测试服务器"
-        exit 1
-    fi
-    
-    # 等待服务器完全启动
-    sleep 2
-    
-    # 运行测试
-    test_basic_functionality
-    test_security_features
-    test_management_api
-    test_rate_limiting
-    test_caching
-    test_error_handling
-    
-    # 生成报告
-    if generate_test_report; then
-        exit 0
+    print_status "pass" "本地 /health 正常"
+    if PORT="$port" HOST=127.0.0.1 "$binary" healthcheck; then
+        print_status "pass" "二进制 healthcheck 子命令正常"
     else
-        exit 1
+        print_status "fail" "二进制 healthcheck 失败"
+        ok=0
     fi
+    if "$binary" --version | grep -q '^ciao-cors '; then
+        print_status "pass" "--version 输出正常"
+    else
+        print_status "fail" "--version 输出异常"
+        ok=0
+    fi
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        print_status "fail" "SIGTERM 后进程未退出"
+        kill -KILL "$pid" 2>/dev/null || true
+        ok=0
+    else
+        wait "$pid" 2>/dev/null
+        print_status "pass" "SIGTERM 优雅退出"
+    fi
+    rm -f "$log_file"
+    return $((ok == 1 ? 0 : 1))
 }
 
-# 运行主函数
+main() {
+    print_separator
+    print_status "info" "CIAO-CORS 测试套件 (Rust 原生)"
+    print_separator
+    if ! command -v cargo &>/dev/null; then
+        print_status "fail" "未安装 Rust/Cargo，无法运行测试"
+        exit 1
+    fi
+    local failed=0
+    run_rust_tests || failed=1
+    if [[ "$RUN_LIVE" == "true" ]]; then
+        run_live_smoke || failed=1
+    fi
+    print_separator
+    if [[ $failed -eq 0 ]]; then
+        print_status "pass" "测试套件全部通过"
+        exit 0
+    fi
+    print_status "fail" "测试套件存在失败"
+    exit 1
+}
+
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     main "$@"
 fi

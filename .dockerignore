@@ -1,10 +1,14 @@
 .git
 .github
 .mimosa
+skills
+docs
+brain
+target
+tests
 *.log
 *.backup
 *.sh
 server_test.ts
-skills
-docs
-brain
+.env
+.env.*

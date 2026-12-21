@@ -1,4 +1,5 @@
 services:
+  # standard 配置示例（默认）
   ciao-cors:
     build:
       context: .
@@ -6,10 +7,12 @@ services:
     image: ciao-cors:latest
     container_name: ciao-cors
     restart: unless-stopped
+    mem_limit: 256m
     ports:
       - "${PORT:-3000}:3000"
     environment:
       - PORT=3000
+      - HOST=0.0.0.0
       - RESOURCE_PROFILE=${RESOURCE_PROFILE:-standard}
       # - PROXY_API_KEY=${PROXY_API_KEY:-}
       # - API_KEY=${API_KEY:-}
@@ -21,8 +24,42 @@ services:
       # - ENABLE_CACHE=true
       # - MAX_CACHE_BYTES=33554432
       # - MAX_CACHE_ENTRIES=1000
+      # - TOTAL_BODY_BUDGET_BYTES=67108864
     healthcheck:
-      test: ["CMD", "deno", "eval", "const p=Deno.env.get('PORT')||'3000';const r=await fetch('http://127.0.0.1:'+p+'/health');if(!r.ok)Deno.exit(1);"]
+      test: ["CMD", "/usr/local/bin/ciao-cors", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  # low-memory 配置示例（128MB 容器；默认不启动）
+  # 用法：docker compose --profile low-memory up -d ciao-cors-low-memory
+  ciao-cors-low-memory:
+    profiles: ["low-memory"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ciao-cors:latest
+    container_name: ciao-cors-low-memory
+    restart: unless-stopped
+    mem_limit: 128m
+    ports:
+      - "${LOW_MEMORY_PORT:-3001}:3000"
+    environment:
+      - PORT=3000
+      - HOST=0.0.0.0
+      - RESOURCE_PROFILE=low-memory
+      # 低内存下可按需进一步覆盖：
+      # - CONCURRENT_LIMIT=4
+      # - TOTAL_CONCURRENT_LIMIT=16
+      # - MAX_BODY_SIZE=1048576
+      # - TOTAL_BODY_BUDGET_BYTES=8388608
+      # - MAX_CACHE_ENTRIES=32
+      # - MAX_CACHE_BYTES=8388608
+      # - MAX_CACHE_ENTRY_BYTES=262144
+      # - CACHE_TTL=15000
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ciao-cors", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
