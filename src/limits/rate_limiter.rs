@@ -37,7 +37,9 @@ impl RateLimiter {
     pub fn new(window_ms: u64, max_requests: u64) -> Self {
         Self {
             state: Mutex::new(State {
-                buckets: LruCache::new(NonZeroUsize::new(DEFAULT_MAX_KEYS).expect("non-zero cap")),
+                buckets: LruCache::sparse(
+                    NonZeroUsize::new(DEFAULT_MAX_KEYS).expect("non-zero cap"),
+                ),
                 window_ms,
                 max_requests,
                 last_cleanup: unix_millis(),
@@ -77,9 +79,7 @@ impl RateLimiter {
             return true;
         }
 
-        if state.buckets.len() >= DEFAULT_MAX_KEYS {
-            cleanup_expired(&mut state, now);
-        }
+        // 容量满时由 LruCache::put 的 O(1) LRU 淘汰处理，避免请求路径全表扫描/克隆。
         state.buckets.put(
             ip.to_string(),
             Bucket {
@@ -168,6 +168,16 @@ mod tests {
             assert!(limiter.check_limit(&format!("198.51.100.{index}")));
         }
         assert_eq!(limiter.get_stats().total_ips, 10_000);
+    }
+
+    #[test]
+    fn maintenance_cleanup_removes_expired_buckets() {
+        let limiter = RateLimiter::new(5, 10);
+        assert!(limiter.check_limit("203.0.113.9"));
+        assert_eq!(limiter.get_stats().total_ips, 1);
+        std::thread::sleep(Duration::from_millis(12));
+        limiter.cleanup();
+        assert_eq!(limiter.get_stats().total_ips, 0);
     }
 
     #[test]

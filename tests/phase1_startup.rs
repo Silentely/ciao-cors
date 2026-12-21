@@ -139,15 +139,18 @@ fn binary_serves_health_reloads_on_hup_and_exits_zero_on_term() {
 
 #[test]
 fn binary_version_and_healthcheck_subcommands_behave_correctly() {
-    let version = Command::new(binary_path())
-        .arg("--version")
-        .output()
-        .expect("run --version");
-    assert!(version.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&version.stdout).trim(),
-        format!("ciao-cors {}", env!("CARGO_PKG_VERSION"))
-    );
+    for flag in ["--version", "-V", "version"] {
+        let version = Command::new(binary_path())
+            .arg(flag)
+            .output()
+            .expect("run version subcommand");
+        assert!(version.status.success(), "{flag}");
+        assert_eq!(
+            String::from_utf8_lossy(&version.stdout).trim(),
+            format!("ciao-cors {}", env!("CARGO_PKG_VERSION")),
+            "{flag}"
+        );
+    }
 
     let dead_port = free_local_port();
     let dead_check = Command::new(binary_path())
@@ -174,6 +177,35 @@ fn binary_version_and_healthcheck_subcommands_behave_correctly() {
         live_check.success(),
         "healthcheck must pass against live server"
     );
+    send_signal(&child, "-TERM");
+    assert!(wait_for_exit(&mut child, Duration::from_secs(5)).success());
+}
+
+#[test]
+fn healthcheck_resolves_localhost_before_fallback() {
+    let port = free_local_port();
+    let mut child = spawn_server_with_env(port, &[("HOST", "localhost")], Stdio::null());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(status) = child.try_wait().expect("poll healthcheck server") {
+            panic!("server bound to localhost exited before healthy: {status}");
+        }
+        let check = Command::new(binary_path())
+            .arg("healthcheck")
+            .env_clear()
+            .env("HOST", "localhost")
+            .env("PORT", port.to_string())
+            .status()
+            .expect("run healthcheck against localhost");
+        if check.success() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("binary healthcheck did not succeed for HOST=localhost on port {port}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     send_signal(&child, "-TERM");
     assert!(wait_for_exit(&mut child, Duration::from_secs(5)).success());
 }
@@ -306,6 +338,35 @@ fn second_sigterm_forces_shutdown_and_releases_listener_resources() {
     drop(active);
     let rebound = TcpListener::bind(("127.0.0.1", port)).expect("listener port must be released");
     drop(rebound);
+}
+
+#[test]
+fn startup_port_conflict_exits_one_with_clear_error() {
+    let held = TcpListener::bind("127.0.0.1:0").expect("hold conflicting port");
+    let port = held.local_addr().expect("held local address").port();
+    let output = Command::new(binary_path())
+        .env_clear()
+        .env("HOST", "127.0.0.1")
+        .env("PORT", port.to_string())
+        .env("ENABLE_LOGGING", "false")
+        .output()
+        .expect("run binary against occupied port");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "port conflict must exit 1: {:?}",
+        output.status
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Failed to start server"),
+        "startup error should be explicit: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("Port {port} is already in use.")),
+        "startup error should identify the occupied port: {stderr}"
+    );
+    drop(held);
 }
 
 #[test]

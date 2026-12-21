@@ -98,15 +98,21 @@ impl Stream for ProxyBodyStream {
         if this.finished {
             return Poll::Ready(None);
         }
-        if let Some(subscription) = &this.forced_shutdown {
+        if let Some(subscription) = this.forced_shutdown.as_mut() {
             if subscription.is_triggered() {
                 this.finish(StreamOutcome::Cancelled);
-                return Poll::Ready(None);
+                return Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "server shutting down",
+                ))));
             }
             subscription.register(cx.waker());
             if subscription.is_triggered() {
                 this.finish(StreamOutcome::Cancelled);
-                return Poll::Ready(None);
+                return Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "server shutting down",
+                ))));
             }
         }
         let Some(inner) = this.inner.as_mut() else {
@@ -291,7 +297,10 @@ mod tests {
             shutdown.trigger();
         };
         let (next, ()) = tokio::join!(body.next(), trigger);
-        assert!(next.is_none(), "triggered subscription must end stream");
+        let error = next
+            .expect("triggered stream must yield an error item")
+            .expect_err("forced shutdown must surface truncation");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
         assert!(
             dropped.load(Ordering::SeqCst),
             "inner stream must be dropped"

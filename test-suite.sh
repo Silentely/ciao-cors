@@ -61,12 +61,10 @@ run_live_smoke() {
     print_status "info" "执行本地二进制冒烟测试"
     print_separator
     local binary="$SCRIPT_DIR/target/debug/ciao-cors"
-    if [[ ! -x "$binary" ]]; then
-        print_status "info" "未找到 debug 二进制，先执行 cargo build --locked --bin ciao-cors"
-        if ! cargo build --locked --bin ciao-cors; then
-            print_status "fail" "构建二进制失败"
-            return 1
-        fi
+    print_status "info" "构建最新 debug 二进制 (cargo build --locked --bin ciao-cors)"
+    if ! cargo build --locked --bin ciao-cors; then
+        print_status "fail" "构建二进制失败"
+        return 1
     fi
     local port="${TEST_PORT:-$((39000 + ($$ % 1000)))}"
     local log_file

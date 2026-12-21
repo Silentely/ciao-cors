@@ -333,10 +333,7 @@ async fn body_idle_timeout_applies_to_normal_but_not_streaming_content_types() {
                     axum::routing::any(|| async {
                         stream_response(
                             "text/plain",
-                            Body::from_stream(timed_stream(vec![(
-                                Bytes::from_static(b"late"),
-                                Duration::from_millis(90),
-                            )])),
+                            Body::from_stream(stream::pending::<Result<Bytes, io::Error>>()),
                         )
                     }),
                 )
@@ -452,6 +449,77 @@ async fn body_idle_timeout_only_counts_time_waiting_for_upstream_not_downstream(
         Bytes::from_static(b"second")
     );
     assert!(body.next().await.is_none());
+}
+
+#[tokio::test]
+async fn body_idle_timeout_resets_on_each_chunk() {
+    let server = TestServer::with_mock_upstream(
+        &[
+            ("REQUIRE_HEADERS", "false"),
+            ("ENABLE_CACHE", "false"),
+            ("ENABLE_LOGGING", "false"),
+            ("TIMEOUT", "5000"),
+            ("BODY_IDLE_TIMEOUT", "200"),
+        ],
+        "127.0.0.1:40000",
+        |router| {
+            router
+                .route(
+                    "/steady",
+                    axum::routing::any(|| async {
+                        stream_response(
+                            "text/plain",
+                            Body::from_stream(timed_stream(vec![
+                                (Bytes::from_static(b"a"), Duration::from_millis(80)),
+                                (Bytes::from_static(b"b"), Duration::from_millis(80)),
+                                (Bytes::from_static(b"c"), Duration::from_millis(80)),
+                                (Bytes::from_static(b"d"), Duration::from_millis(80)),
+                            ])),
+                        )
+                    }),
+                )
+                .route(
+                    "/stall",
+                    axum::routing::any(|| async {
+                        stream_response(
+                            "text/plain",
+                            Body::from_stream(
+                                stream::iter(vec![Ok::<Bytes, io::Error>(Bytes::from_static(
+                                    b"a",
+                                ))])
+                                .chain(stream::pending::<Result<Bytes, io::Error>>()),
+                            ),
+                        )
+                    }),
+                )
+                .fallback(|| async { common::json_text_response(200, "fallback") })
+        },
+    );
+
+    // 每块间隔 80ms < 200ms，但总时长 320ms > 200ms；块间必须重置空闲计时器。
+    let steady = server
+        .send(get(
+            &target_uri("http://idle-reset.example.net/steady"),
+            &[],
+        ))
+        .await;
+    assert_eq!(steady.status(), StatusCode::OK);
+    assert_eq!(response_text(steady).await, "abcd");
+
+    // 首块后等待 400ms > 200ms，普通响应应触发空闲超时并释放并发许可。
+    let stall = server
+        .send(get(&target_uri("http://idle-reset.example.net/stall"), &[]))
+        .await;
+    assert_eq!(stall.status(), StatusCode::OK);
+    let stalled = axum::body::to_bytes(stall.into_body(), usize::MAX).await;
+    assert!(
+        stalled.is_err(),
+        "stalled stream must fail with idle timeout"
+    );
+
+    let stats = response_json(server.send(get("/_api/stats", &[])).await).await;
+    assert_eq!(stats["concurrency"]["totalCount"], 0);
+    assert_eq!(stats["concurrency"]["activeIPs"], 0);
 }
 
 #[tokio::test]
@@ -1005,4 +1073,111 @@ async fn shutdown_timeout_forces_cancel_of_active_stream_and_releases_all_resour
         .expect("listener port must be released after forced shutdown");
     drop(rebound);
     drop(stream);
+}
+
+#[tokio::test]
+async fn forced_shutdown_aborts_streaming_body_with_error() {
+    let server = TestServer::with_mock_upstream(
+        &[
+            ("REQUIRE_HEADERS", "false"),
+            ("ENABLE_CACHE", "false"),
+            ("ENABLE_LOGGING", "false"),
+        ],
+        "127.0.0.1:40000",
+        |router| {
+            router.fallback(|| async {
+                stream_response(
+                    "application/octet-stream",
+                    Body::from_stream(
+                        stream::iter(vec![Ok::<Bytes, io::Error>(Bytes::from_static(b"first"))])
+                            .chain(stream::pending::<Result<Bytes, io::Error>>()),
+                    ),
+                )
+            })
+        },
+    );
+
+    let response = server
+        .send(get(
+            &target_uri("http://forced-stream.example.net/data"),
+            &[],
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    assert_eq!(
+        body.next().await.expect("chunk").expect("bytes"),
+        Bytes::from_static(b"first")
+    );
+
+    server.state().trigger_forced_shutdown();
+    let next = body.next().await.expect("truncation error item");
+    assert!(
+        next.is_err(),
+        "forced shutdown must abort chunked body instead of clean EOF"
+    );
+    assert_eq!(server.state().concurrency_stats().total_count, 0);
+}
+
+#[tokio::test]
+async fn forced_shutdown_returns_503_to_direct_and_inflight_requests() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered_clone = Arc::clone(&entered);
+    let release_clone = Arc::clone(&release);
+    let server = TestServer::with_mock_upstream(
+        &[
+            ("REQUIRE_HEADERS", "false"),
+            ("ENABLE_CACHE", "false"),
+            ("ENABLE_LOGGING", "false"),
+        ],
+        "127.0.0.1:40000",
+        move |router| {
+            let entered = Arc::clone(&entered_clone);
+            let release = Arc::clone(&release_clone);
+            router.fallback(move |_request: axum::extract::Request| {
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    common::json_text_response(200, "late")
+                }
+            })
+        },
+    );
+
+    let pending = server.send(get(
+        &target_uri("http://forced-shutdown.example.net/blocked"),
+        &[],
+    ));
+    tokio::pin!(pending);
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    tokio::select! {
+        _ = &mut pending => panic!("request should remain blocked on upstream"),
+        _ = &mut entered_wait => {}
+    }
+
+    server.state().trigger_forced_shutdown();
+    let response = pending.await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = response_json(response).await;
+    assert_eq!(body["error"], true);
+    assert_eq!(body["code"], "SERVICE_UNAVAILABLE");
+    assert_eq!(body["message"], "Server is shutting down");
+    assert_eq!(body["retryAfter"], 1);
+
+    let stats = server.state().concurrency_stats();
+    assert_eq!(stats.total_count, 0);
+    assert_eq!(stats.active_ips, 0);
+    release.notify_one();
+
+    // 强制停机信号已触发时，后续请求直接由 handle_any 返回 503。
+    let direct = server.send(get("/health", &[])).await;
+    assert_eq!(direct.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response_json(direct).await["message"],
+        "Server is shutting down"
+    );
 }

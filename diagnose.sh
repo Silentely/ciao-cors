@@ -118,8 +118,9 @@ check_network() {
     print_separator
     print_status "info" "网络检查"
     print_separator
-    local port
+    local port host
     port=$(config_value PORT 3000)
+    host=$(config_value HOST 0.0.0.0)
     local listening=false
     if command -v ss &>/dev/null && ss -tuln 2>/dev/null | grep -q ":${port} "; then
         listening=true
@@ -133,7 +134,7 @@ check_network() {
         print_status "error" "端口 $port 未监听"
         return 1
     fi
-    if [[ -x "$BINARY_PATH" ]] && PORT="$port" "$BINARY_PATH" healthcheck; then
+    if [[ -x "$BINARY_PATH" ]] && HOST="$host" PORT="$port" "$BINARY_PATH" healthcheck; then
         print_status "success" "健康检查通过"
         return 0
     fi

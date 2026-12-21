@@ -149,12 +149,7 @@ pub fn normalize_exempt_domain_entry(raw: &str) -> Option<String> {
     Some(hostname)
 }
 
-/// 解析 `REQUIRE_HEADERS_EXEMPT_DOMAINS`：规范化、去重并丢弃非法条目。
-pub fn parse_exempt_domains(entries: &[String]) -> Vec<String> {
-    parse_exempt_domains_with_warnings(entries).0
-}
-
-/// 与 [`parse_exempt_domains`] 相同，同时返回非法条目的告警文本。
+/// 解析 `REQUIRE_HEADERS_EXEMPT_DOMAINS`：规范化、去重并丢弃非法条目，同时返回告警文本。
 pub fn parse_exempt_domains_with_warnings(entries: &[String]) -> (Vec<String>, Vec<String>) {
     let mut normalized = Vec::new();
     let mut warnings = Vec::new();
@@ -206,7 +201,7 @@ pub fn resolve_target_hostname(target_path: &str) -> Option<String> {
 mod tests {
     use super::{
         fix_url, is_header_exempt_domain, normalize_exempt_domain_entry, normalize_hostname,
-        parse_exempt_domains, parse_exempt_domains_with_warnings, resolve_target_hostname,
+        parse_exempt_domains_with_warnings, resolve_target_hostname,
     };
 
     #[test]
@@ -296,7 +291,6 @@ mod tests {
         let (parsed, warnings) = parse_exempt_domains_with_warnings(&entries);
         assert_eq!(parsed, vec!["api.example.com", "xn--mnchen-3ya.example"]);
         assert_eq!(warnings.len(), 2);
-        assert_eq!(parse_exempt_domains(&entries), parsed);
     }
 
     #[test]

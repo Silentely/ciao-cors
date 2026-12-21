@@ -128,9 +128,10 @@ grep -q "ExecStart=${INSTALL_DIR}/ciao-cors" "$SYSTEMD_SERVICE_FILE" || fail "se
 ls "$BACKUP_DIR"/ciao-cors-2.9.0-* >/dev/null 2>&1 || fail "previous binary backup missing"
 [[ "${service_events[*]}" == "stop start" ]] || fail "unexpected service events: ${service_events[*]}"
 
-# 6. 新版本启动失败时回滚到旧二进制
+# 6. 新版本启动失败时回滚到旧二进制，并恢复旧 systemd 单元（保留自定义配置）
 printf '#!/bin/sh\necho "ciao-cors 2.9.0"\n' > "$INSTALL_DIR/ciao-cors"
 chmod +x "$INSTALL_DIR/ciao-cors"
+printf '\nUser=custom-old\n' >> "$SYSTEMD_SERVICE_FILE"
 service_events=()
 stop_service() { service_events+=("stop"); }
 start_service() {
@@ -145,6 +146,7 @@ if update_service; then
     fail "failed health start must return failure even after rollback"
 fi
 grep -q "2.9.0" "$INSTALL_DIR/ciao-cors" || fail "binary was not rolled back"
+grep -q "^User=custom-old$" "$SYSTEMD_SERVICE_FILE" || fail "previous systemd unit was not restored on rollback"
 [[ "${service_events[*]}" == "stop start-new stop start-old" ]] || fail "unexpected rollback events: ${service_events[*]}"
 
 # 7. 旧 Deno 服务迁移启动失败时恢复旧 systemd 单元、保留旧源码与配置并移除新二进制
@@ -201,5 +203,83 @@ mkdir -p "$INSTALL_DIR"
 if detect_legacy_deno_deployment; then
     fail "clean Rust install must not be treated as legacy Deno"
 fi
+
+# 9. 配置写入保留 sed 特殊字符（API_KEY 可能包含 & | \）
+special_config="$fixture/special-config.env"
+printf 'API_KEY=old\nPORT=3456\n' > "$special_config"
+CONFIG_FILE="$special_config"
+special_value='a&b|c\d/e'
+set_config_key API_KEY "$special_value"
+[[ "$(grep '^API_KEY=' "$special_config" | cut -d'=' -f2-)" == "$special_value" ]] || fail "set_config_key corrupted special characters"
+grep -q '^PORT=3456$' "$special_config" || fail "set_config_key modified unrelated keys"
+
+# 10. 旧 Deno 首次安装启动失败时恢复旧 systemd 单元、保留旧源码与配置并移除新二进制
+INSTALL_DIR="$fixture/legacy-install-fail"
+BINARY_PATH="$INSTALL_DIR/ciao-cors"
+BACKUP_DIR="$fixture/legacy-install-backups"
+SYSTEMD_SERVICE_FILE="$fixture/legacy-install.service"
+CONFIG_DIR="$fixture/legacy-install-config"
+CONFIG_FILE="$CONFIG_DIR/config.env"
+mkdir -p "$INSTALL_DIR/src" "$CONFIG_DIR"
+printf 'old entry\n' > "$INSTALL_DIR/server.ts"
+printf 'old module\n' > "$INSTALL_DIR/src/api.ts"
+printf 'ExecStart=/usr/bin/deno run --allow-net server.ts\n' > "$SYSTEMD_SERVICE_FILE"
+printf 'PORT=3456\nAPI_KEY=keep-me\n' > "$CONFIG_FILE"
+service_events=()
+check_requirements() { return 0; }
+configure_firewall() { :; }
+show_service_info() { :; }
+systemctl() { return 0; }
+stop_service() { service_events+=("stop"); }
+download_project() {
+    local dest=$1
+    mkdir -p "$(dirname "$dest")"
+    printf '#!/bin/sh\necho "ciao-cors 3.0.0"\n' > "$dest"
+    chmod +x "$dest"
+    DOWNLOAD_METHOD="release"
+    return 0
+}
+start_service() {
+    if grep -q "ExecStart=/usr/bin/deno" "$SYSTEMD_SERVICE_FILE"; then
+        service_events+=("start-old")
+        return 0
+    fi
+    service_events+=("start-new")
+    return 1
+}
+if install_service; then
+    fail "failed legacy install must return failure after restoring old unit"
+fi
+grep -q "ExecStart=/usr/bin/deno" "$SYSTEMD_SERVICE_FILE" || fail "old systemd unit was not restored after install failure"
+[[ -f "$INSTALL_DIR/server.ts" && -f "$INSTALL_DIR/src/api.ts" ]] || fail "legacy source must remain after failed install"
+[[ ! -e "$BINARY_PATH" ]] || fail "failed legacy install should remove new binary"
+[[ "$(cat "$CONFIG_FILE")" == $'PORT=3456\nAPI_KEY=keep-me' ]] || fail "legacy config must be preserved on failed install"
+ls "$BACKUP_DIR"/ciao-cors.service.* >/dev/null 2>&1 || fail "old service unit backup missing after failed install"
+[[ "${service_events[*]}" == "stop start-new stop start-old" ]] || fail "unexpected legacy install rollback events: ${service_events[*]}"
+
+# 11. 非交互卸载默认保留配置与备份；仅显式 DEPLOY_PURGE_CONFIG=1 才删除
+INSTALL_DIR="$fixture/uninstall-install"
+BINARY_PATH="$INSTALL_DIR/ciao-cors"
+BACKUP_DIR="$INSTALL_DIR/backups"
+CONFIG_DIR="$fixture/uninstall-config"
+CONFIG_FILE="$CONFIG_DIR/config.env"
+SYSTEMD_SERVICE_FILE="$fixture/uninstall.service"
+mkdir -p "$INSTALL_DIR" "$BACKUP_DIR" "$CONFIG_DIR"
+printf '#!/bin/sh\necho "ciao-cors 3.0.0"\n' > "$BINARY_PATH"
+chmod +x "$BINARY_PATH"
+printf 'old backup\n' > "$BACKUP_DIR/backup.txt"
+printf 'old unit\n' > "$SYSTEMD_SERVICE_FILE"
+printf 'PORT=3456\nAPI_KEY=keep-me\n' > "$CONFIG_FILE"
+service_events=()
+DEPLOY_NON_INTERACTIVE=1
+unset DEPLOY_PURGE_CONFIG
+uninstall_service || fail "non-interactive uninstall should succeed"
+[[ ! -e "$BINARY_PATH" && ! -e "$SYSTEMD_SERVICE_FILE" ]] || fail "uninstall must remove binary and unit"
+[[ -f "$CONFIG_FILE" && -f "$BACKUP_DIR/backup.txt" ]] || fail "non-interactive uninstall must preserve config and backups"
+[[ "${service_events[*]}" == "stop" ]] || fail "unexpected uninstall service events: ${service_events[*]}"
+
+DEPLOY_PURGE_CONFIG=1 uninstall_service || fail "explicit purge uninstall should succeed"
+[[ ! -e "$CONFIG_DIR" && ! -e "$BACKUP_DIR" ]] || fail "explicit purge must remove config and backups"
+unset DEPLOY_PURGE_CONFIG
 
 echo 'Deployment download, checksum, source fallback, legacy migration and rollback checks passed'

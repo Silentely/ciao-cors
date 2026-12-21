@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use serde::Serialize;
 
 use crate::error::ConfigError;
-use crate::security::hostname::parse_exempt_domains_with_warnings;
+use crate::security::hostname::{normalize_hostname, parse_exempt_domains_with_warnings};
 
 /// 默认阻断的常见 URL 关键字（与 TypeScript 版本保持一致）。
 pub const DEFAULT_BLOCKED_KEYWORDS: &[&str] = &[
@@ -131,20 +131,6 @@ impl CompiledConfig {
 
 pub fn compile_config(config: &Config) -> CompiledConfig {
     CompiledConfig::compile(config)
-}
-
-/// 一次请求处理期间持有的不可变配置快照。
-#[derive(Debug, Clone)]
-pub struct RuntimeConfig {
-    pub config: Config,
-    pub compiled: CompiledConfig,
-}
-
-impl RuntimeConfig {
-    pub fn new(config: Config) -> Self {
-        let compiled = CompiledConfig::compile(&config);
-        Self { config, compiled }
-    }
 }
 
 /// 一次配置加载的结果，包含非致命告警。
@@ -440,8 +426,15 @@ fn validate_array_config(arr: Vec<String>, name: &str, warnings: &mut Vec<String
 fn normalize_domain_list(items: Vec<String>) -> Vec<String> {
     items
         .into_iter()
-        .map(|item| item.trim().to_lowercase().trim_end_matches('.').to_string())
-        .filter(|item| !item.is_empty())
+        .filter_map(|item| {
+            let trimmed = item.trim().to_lowercase();
+            let trimmed = trimmed.trim_end_matches('.');
+            if trimmed.is_empty() {
+                return None;
+            }
+            // 与请求主机名使用同一 IDNA/小写规范化，避免 Unicode 配置项永久无法命中。
+            Some(normalize_hostname(trimmed).unwrap_or_else(|| trimmed.to_string()))
+        })
         .collect()
 }
 
@@ -495,13 +488,18 @@ where
     let Some(raw) = lookup("PORT").filter(|value| !value.is_empty()) else {
         return 3000;
     };
-    match parse_js_integer(&raw) {
-        Some(port) if (1..=65535).contains(&port) => port as u16,
-        _ => {
+    match parse_port_value(&raw) {
+        Some(port) => port,
+        None => {
             warnings.push(format!("Invalid port {raw}, using default 3000"));
             3000
         }
     }
+}
+
+/// 使用与配置加载一致的 `parseInt` 语义解析端口，供 `healthcheck` 子命令复用。
+pub fn parse_port_value(raw: &str) -> Option<u16> {
+    parse_js_integer(raw).and_then(|port| (1..=65535).contains(&port).then_some(port as u16))
 }
 
 fn parse_u64_env<F>(lookup: &F, name: &str, default: u64, warnings: &mut Vec<String>) -> u64
@@ -886,6 +884,29 @@ mod tests {
         );
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("*.bad.example"));
+    }
+
+    #[test]
+    fn parse_port_value_matches_config_parse_int_semantics() {
+        assert_eq!(super::parse_port_value("0x10"), Some(16));
+        assert_eq!(super::parse_port_value(" 0080 "), Some(80));
+        assert_eq!(super::parse_port_value("70000"), None);
+        assert_eq!(super::parse_port_value("abc"), None);
+        assert_eq!(super::parse_port_value(""), None);
+    }
+
+    #[test]
+    fn domain_lists_normalize_idna_hosts() {
+        let (config, warnings) = load(&[
+            ("BLOCKED_DOMAINS", "münchen.example,Evil.Org."),
+            ("ALLOWED_DOMAINS", "München.Example."),
+        ]);
+        assert!(warnings.is_empty());
+        assert_eq!(
+            config.blocked_domains,
+            vec!["xn--mnchen-3ya.example", "evil.org"]
+        );
+        assert_eq!(config.allowed_domains, vec!["xn--mnchen-3ya.example"]);
     }
 
     #[test]

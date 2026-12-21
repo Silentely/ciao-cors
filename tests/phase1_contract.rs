@@ -815,6 +815,45 @@ async fn management_auth_supports_query_key_trailing_slash_and_rejects_bad_keys(
 }
 
 #[tokio::test]
+async fn management_disabled_unknown_route_and_header_priority() {
+    let disabled = TestServer::new(&[
+        ("API_KEY", "admin-secret"),
+        ("ENABLE_MANAGEMENT_API", "false"),
+    ]);
+    let disabled_response = disabled.send(get("/_api/stats", &[])).await;
+    assert_eq!(disabled_response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response_json(disabled_response).await["message"],
+        "Management API disabled"
+    );
+
+    let server = TestServer::new(&[("API_KEY", "admin-secret"), ("ENABLE_LOGGING", "false")]);
+    let unknown = server
+        .send(get(
+            "/_api/unknown",
+            &[("Authorization", "Bearer admin-secret")],
+        ))
+        .await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response_json(unknown).await["message"],
+        "API endpoint not found"
+    );
+
+    let wrong_header = server
+        .send(get(
+            "/_api/health?key=admin-secret",
+            &[("Authorization", "Bearer wrong")],
+        ))
+        .await;
+    assert_eq!(wrong_header.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response_json(wrong_header).await["message"],
+        "Invalid API key"
+    );
+}
+
+#[tokio::test]
 async fn management_mutations_require_auth_and_post() {
     let server = TestServer::new(&[
         ("API_KEY", "management-test-key"),

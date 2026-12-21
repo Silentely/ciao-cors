@@ -49,6 +49,15 @@ json_number() {
     fi
 }
 
+api_get() {
+    local url=$1 key=$2
+    if [[ -n "$key" ]]; then
+        curl -fsS -H "Authorization: Bearer ${key}" --connect-timeout 5 --max-time 10 "$url" 2>/dev/null
+    else
+        curl -fsS --connect-timeout 5 --max-time 10 "$url" 2>/dev/null
+    fi
+}
+
 main() {
     print_separator
     echo -e "${BLUE}CIAO-CORS 统计功能测试工具 (Rust 原生)${NC}"
@@ -60,9 +69,10 @@ main() {
         exit 1
     fi
 
-    local port api_key enable_stats
+    local port api_key proxy_key enable_stats
     port=$(config_value PORT 3000)
     api_key=$(config_value API_KEY "")
+    proxy_key=$(config_value PROXY_API_KEY "")
     enable_stats=$(config_value ENABLE_STATS true)
 
     print_status "info" "当前配置: 端口=$port, API_KEY=$([[ -n "$api_key" ]] && echo 已设置 || echo 未设置), ENABLE_STATS=$enable_stats"
@@ -77,10 +87,9 @@ main() {
     fi
 
     local stats_url="http://127.0.0.1:${port}/_api/stats"
-    [[ -n "$api_key" ]] && stats_url="${stats_url}?key=${api_key}"
 
     local initial_stats initial_requests=0
-    if initial_stats=$(curl -fsS --connect-timeout 5 --max-time 10 "$stats_url" 2>/dev/null); then
+    if initial_stats=$(api_get "$stats_url" "$api_key"); then
         initial_requests=$(json_number "$initial_stats" totalRequests)
         print_status "success" "初始请求数: $initial_requests"
     else
@@ -91,7 +100,12 @@ main() {
     if [[ -n "$TEST_TARGET" ]]; then
         print_status "info" "发送测试代理请求: $TEST_TARGET"
         local code
-        code=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 20 "http://127.0.0.1:${port}/${TEST_TARGET}" 2>/dev/null || echo "000")
+        local -a proxy_request_args=(
+            -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 20
+            -H "X-Requested-With: XMLHttpRequest"
+        )
+        [[ -n "$proxy_key" ]] && proxy_request_args+=(-H "X-Proxy-Key: ${proxy_key}")
+        code=$(curl "${proxy_request_args[@]}" "http://127.0.0.1:${port}/${TEST_TARGET}" 2>/dev/null || echo "000")
         if [[ "$code" == "200" ]]; then
             print_status "success" "代理请求成功 (HTTP 200)"
         else
@@ -103,7 +117,7 @@ main() {
     fi
 
     local final_stats
-    if ! final_stats=$(curl -fsS --connect-timeout 5 --max-time 10 "$stats_url" 2>/dev/null); then
+    if ! final_stats=$(api_get "$stats_url" "$api_key"); then
         print_status "error" "无法获取更新后的统计数据"
         exit 1
     fi

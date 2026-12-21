@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName};
+use http::HeaderMap;
 use lru::LruCache;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -34,7 +34,6 @@ pub struct CacheSnapshot {
 #[derive(Debug, Clone)]
 pub struct CachedResponseEntry {
     pub status: u16,
-    pub status_text: String,
     pub headers: HeaderMap,
     pub body: Bytes,
     pub timestamp: u64,
@@ -45,7 +44,6 @@ pub struct CachedResponseEntry {
 impl CachedResponseEntry {
     pub fn new(
         status: u16,
-        status_text: String,
         headers: HeaderMap,
         body: Bytes,
         vary: HashMap<String, Option<String>>,
@@ -54,7 +52,6 @@ impl CachedResponseEntry {
         let size = compute_entry_size(body.len(), &headers, &vary);
         Self {
             status,
-            status_text,
             headers,
             body,
             timestamp,
@@ -119,7 +116,8 @@ impl ByteLruCache {
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(CacheState {
-                    map: LruCache::new(
+                    // 使用稀疏容量：`MAX_CACHE_ENTRIES` 可被配置为超大值，不能预分配容量。
+                    map: LruCache::sparse(
                         NonZeroUsize::new(max_entries.max(1)).expect("non-zero capacity"),
                     ),
                     current_bytes: 0,
@@ -218,6 +216,26 @@ impl ByteLruCache {
     }
 
     pub fn set(&self, key: String, entry: CachedResponseEntry) -> bool {
+        self.set_inner(key, entry, None)
+    }
+
+    /// 仅当缓存实例自 `expected_generation` 以来未被清理时才写入；
+    /// 代数检查与写入在同一把状态锁内完成，避免 `clear()` 后的旧流重新回填。
+    fn set_for_generation(
+        &self,
+        key: String,
+        entry: CachedResponseEntry,
+        expected_generation: u64,
+    ) -> bool {
+        self.set_inner(key, entry, Some(expected_generation))
+    }
+
+    fn set_inner(
+        &self,
+        key: String,
+        entry: CachedResponseEntry,
+        expected_generation: Option<u64>,
+    ) -> bool {
         if self.inner.max_entries == 0
             || entry.size > self.inner.max_entry_bytes
             || entry.size > self.inner.max_bytes
@@ -226,6 +244,11 @@ impl ByteLruCache {
         }
         self.maybe_cleanup();
         let mut state = self.lock_state();
+        if let Some(expected_generation) = expected_generation
+            && self.inner.generation.load(Ordering::SeqCst) != expected_generation
+        {
+            return false;
+        }
 
         if let Some(old) = state.map.pop(&key) {
             state.current_bytes = state.current_bytes.saturating_sub(old.size);
@@ -378,18 +401,15 @@ pub struct CacheTap {
     headers: HeaderMap,
     vary: HashMap<String, Option<String>>,
     status: u16,
-    status_text: String,
     cacheable: bool,
     generation: u64,
 }
 
 impl CacheTap {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cache: ByteLruCache,
         key: String,
         status: u16,
-        status_text: String,
         headers: HeaderMap,
         vary: HashMap<String, Option<String>>,
     ) -> Self {
@@ -403,7 +423,6 @@ impl CacheTap {
             headers,
             vary,
             status,
-            status_text,
             cacheable: true,
             generation,
         }
@@ -448,16 +467,9 @@ impl CacheTap {
         let body = Bytes::from(body);
         let headers = std::mem::take(&mut self.headers);
         let vary = std::mem::take(&mut self.vary);
-        let entry = CachedResponseEntry::new(
-            self.status,
-            self.status_text.clone(),
-            headers,
-            body,
-            vary,
-            unix_millis(),
-        );
+        let entry = CachedResponseEntry::new(self.status, headers, body, vary, unix_millis());
         let key = std::mem::take(&mut self.key);
-        let _ = self.cache.set(key, entry);
+        let _ = self.cache.set_for_generation(key, entry, self.generation);
         self.reservation.release();
     }
 
@@ -542,13 +554,6 @@ pub fn collect_vary_values(
     vary
 }
 
-pub fn header_name_from_str(name: &str) -> Option<HeaderName> {
-    HeaderName::from_bytes(name.as_bytes()).ok()
-}
-
-/// 保留旧命名供外部调用。
-pub type CacheHandle = ByteLruCache;
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -565,7 +570,6 @@ mod tests {
         headers.insert("content-type", HeaderValue::from_static("text/plain"));
         CachedResponseEntry::new(
             200,
-            "OK".to_string(),
             headers,
             Bytes::copy_from_slice(body),
             HashMap::new(),
@@ -631,7 +635,6 @@ mod tests {
 
         let old = CachedResponseEntry::new(
             200,
-            "OK".into(),
             HeaderMap::new(),
             Bytes::from_static(b"old"),
             HashMap::new(),
@@ -649,6 +652,26 @@ mod tests {
         let mut reservation = cache.create_reservation();
         assert!(!reservation.try_reserve(1));
         assert_eq!(cache.pending_reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn huge_entry_limit_is_sparse_and_does_not_panic() {
+        let cache = ByteLruCache::new(usize::MAX, 1024, 1024);
+        assert!(cache.set("k".into(), entry(b"v")));
+        assert!(cache.get("k", None).is_some());
+    }
+
+    #[test]
+    fn generation_guarded_set_rejects_stale_commit_and_accepts_current() {
+        let cache = ByteLruCache::new(10, 100_000, 100_000);
+        let stale_generation = cache.generation();
+        cache.clear();
+
+        assert!(!cache.set_for_generation("late".into(), entry(b"late"), stale_generation));
+        assert!(cache.get("late", None).is_none());
+
+        let current_generation = cache.generation();
+        assert!(cache.set_for_generation("fresh".into(), entry(b"fresh"), current_generation));
     }
 
     #[test]
@@ -673,7 +696,6 @@ mod tests {
             cache.clone(),
             "key1".into(),
             200,
-            "OK".into(),
             HeaderMap::new(),
             HashMap::new(),
         );
@@ -689,7 +711,6 @@ mod tests {
             cache.clone(),
             "key2".into(),
             200,
-            "OK".into(),
             HeaderMap::new(),
             HashMap::new(),
         );
@@ -703,7 +724,6 @@ mod tests {
             cache.clone(),
             "key3".into(),
             200,
-            "OK".into(),
             HeaderMap::new(),
             HashMap::new(),
         );

@@ -8,9 +8,6 @@ use thiserror::Error;
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProxyError {
     #[error("{message}")]
-    PayloadTooLarge { message: String },
-
-    #[error("{message}")]
     RedirectBlocked { message: String },
 
     #[error("{message}")]
@@ -24,29 +21,9 @@ pub enum ProxyError {
         message: String,
         public_message: String,
     },
-
-    /// 兼容旧版通用 `ProxyError` 构造能力。
-    #[error("{message}")]
-    Custom {
-        status_code: u16,
-        code: String,
-        message: String,
-        public_message: String,
-        retryable: bool,
-    },
 }
 
 impl ProxyError {
-    pub fn payload_too_large() -> Self {
-        Self::payload_too_large_with("Request body too large")
-    }
-
-    pub fn payload_too_large_with(message: impl Into<String>) -> Self {
-        Self::PayloadTooLarge {
-            message: message.into(),
-        }
-    }
-
     pub fn redirect_blocked(message: impl Into<String>) -> Self {
         Self::RedirectBlocked {
             message: message.into(),
@@ -82,65 +59,37 @@ impl ProxyError {
         }
     }
 
-    pub fn custom(
-        status_code: u16,
-        code: impl Into<String>,
-        message: impl Into<String>,
-        public_message: Option<String>,
-        retryable: bool,
-    ) -> Self {
-        let message = message.into();
-        let public_message = public_message.unwrap_or_else(|| message.clone());
-        Self::Custom {
-            status_code,
-            code: code.into(),
-            message,
-            public_message,
-            retryable,
-        }
-    }
-
     pub fn status_code(&self) -> u16 {
         match self {
-            Self::PayloadTooLarge { .. } => 413,
             Self::RedirectBlocked { .. } => 403,
             Self::TooManyRedirects { .. } => 502,
             Self::UpstreamTimeout { .. } => 504,
             Self::UpstreamConnection { .. } => 502,
-            Self::Custom { status_code, .. } => *status_code,
         }
     }
 
     pub fn code(&self) -> &str {
         match self {
-            Self::PayloadTooLarge { .. } => "PAYLOAD_TOO_LARGE",
             Self::RedirectBlocked { .. } => "REDIRECT_BLOCKED",
             Self::TooManyRedirects { .. } => "TOO_MANY_REDIRECTS",
             Self::UpstreamTimeout { .. } => "UPSTREAM_TIMEOUT",
             Self::UpstreamConnection { .. } => "UPSTREAM_CONNECTION_ERROR",
-            Self::Custom { code, .. } => code,
         }
     }
 
     pub fn public_message(&self) -> &str {
         match self {
-            Self::PayloadTooLarge { message }
-            | Self::RedirectBlocked { message }
-            | Self::TooManyRedirects { message } => message,
+            Self::RedirectBlocked { message } | Self::TooManyRedirects { message } => message,
             Self::UpstreamTimeout { .. } => "Request timeout",
             Self::UpstreamConnection { public_message, .. } => public_message,
-            Self::Custom { public_message, .. } => public_message,
         }
     }
 
     pub fn retryable(&self) -> bool {
-        match self {
-            Self::UpstreamTimeout { .. } | Self::UpstreamConnection { .. } => true,
-            Self::Custom { retryable, .. } => *retryable,
-            Self::PayloadTooLarge { .. }
-            | Self::RedirectBlocked { .. }
-            | Self::TooManyRedirects { .. } => false,
-        }
+        matches!(
+            self,
+            Self::UpstreamTimeout { .. } | Self::UpstreamConnection { .. }
+        )
     }
 }
 
@@ -158,12 +107,6 @@ mod tests {
     #[test]
     fn typed_proxy_errors_map_to_contract_status_codes() {
         let cases = [
-            (
-                ProxyError::payload_too_large(),
-                413,
-                "PAYLOAD_TOO_LARGE",
-                false,
-            ),
             (
                 ProxyError::redirect_blocked("Redirect blocked"),
                 403,
@@ -204,15 +147,6 @@ mod tests {
             ProxyError::upstream_connection().public_message(),
             "Upstream connection failed"
         );
-    }
-
-    #[test]
-    fn custom_error_defaults_public_message_to_message() {
-        let error = ProxyError::custom(418, "TEAPOT", "internal detail", None, false);
-        assert_eq!(error.status_code(), 418);
-        assert_eq!(error.code(), "TEAPOT");
-        assert_eq!(error.public_message(), "internal detail");
-        assert!(!error.retryable());
     }
 
     #[test]

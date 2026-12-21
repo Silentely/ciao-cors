@@ -517,6 +517,72 @@ async fn cache_inflight_budget_released_on_cancel_and_error() {
 }
 
 #[tokio::test]
+async fn oversized_stream_is_delivered_but_not_cached_and_releases_reservation() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&calls);
+    let server = TestServer::with_mock_upstream(
+        &[
+            ("REQUIRE_HEADERS", "false"),
+            ("ENABLE_CACHE", "true"),
+            ("ENABLE_LOGGING", "false"),
+            ("MAX_CACHE_ENTRIES", "10"),
+            ("MAX_CACHE_BYTES", "2000"),
+            ("MAX_CACHE_ENTRY_BYTES", "512"),
+        ],
+        "127.0.0.1:40000",
+        move |router| {
+            let calls = Arc::clone(&calls_clone);
+            router.fallback(move || {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let mut response =
+                        Response::new(Body::from_stream(futures_util::stream::iter(vec![
+                            Ok::<Bytes, io::Error>(Bytes::from(vec![b'a'; 300])),
+                            Ok(Bytes::from(vec![b'b'; 300])),
+                        ])));
+                    response.headers_mut().insert(
+                        CONTENT_TYPE,
+                        "application/octet-stream".parse().expect("header"),
+                    );
+                    response
+                        .headers_mut()
+                        .insert("cache-control", "public".parse().expect("header"));
+                    response
+                }
+            })
+        },
+    );
+
+    let target = target_uri("http://oversized-cache.example.net/stream");
+    let first = server.send(get(&target, &[])).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(first.into_body(), usize::MAX)
+        .await
+        .expect("oversized stream body");
+    assert_eq!(body.len(), 600);
+    assert!(body[..300].iter().all(|byte| *byte == b'a'));
+    assert!(body[300..].iter().all(|byte| *byte == b'b'));
+
+    let stats = response_json(server.send(get("/_api/stats", &[])).await).await;
+    assert_eq!(stats["cache"]["entries"], 0);
+    assert_eq!(stats["cache"]["pendingReservedBytes"], 0);
+    assert_eq!(stats["concurrency"]["totalCount"], 0);
+
+    let second = server.send(get(&target, &[])).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_body = axum::body::to_bytes(second.into_body(), usize::MAX)
+        .await
+        .expect("second oversized stream body");
+    assert_eq!(second_body.len(), 600);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "oversized stream must not be served from cache"
+    );
+}
+
+#[tokio::test]
 async fn cache_reload_isolates_pending_reservation_between_instances() {
     let server = TestServer::with_mock_upstream(
         &[
@@ -684,6 +750,77 @@ async fn cached_cors_rebuilt_for_current_origin_and_clear_blocks_old_stream_comm
     let stats = response_json(server.send(get("/_api/stats", &[])).await).await;
     assert_eq!(stats["cache"]["entries"], 0);
     assert_eq!(stats["cache"]["pendingReservedBytes"], 0);
+}
+
+#[tokio::test]
+async fn clear_blocks_commit_of_stream_completing_after_clear() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&calls);
+    let server = TestServer::with_mock_upstream(
+        &[
+            ("REQUIRE_HEADERS", "false"),
+            ("ENABLE_CACHE", "true"),
+            ("ENABLE_LOGGING", "false"),
+            ("MAX_CACHE_ENTRIES", "10"),
+            ("MAX_CACHE_BYTES", "65536"),
+            ("MAX_CACHE_ENTRY_BYTES", "8192"),
+        ],
+        "127.0.0.1:40000",
+        move |router| {
+            let calls = Arc::clone(&calls_clone);
+            router.fallback(move || {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let mut response =
+                        Response::new(Body::from_stream(futures_util::stream::iter(vec![
+                            Ok::<Bytes, io::Error>(Bytes::from(vec![b'a'; 10])),
+                            Ok(Bytes::from(vec![b'b'; 10])),
+                        ])));
+                    response.headers_mut().insert(
+                        CONTENT_TYPE,
+                        "application/octet-stream".parse().expect("header"),
+                    );
+                    response
+                        .headers_mut()
+                        .insert("cache-control", "public".parse().expect("header"));
+                    response
+                }
+            })
+        },
+    );
+
+    let target = target_uri("http://clear-commit.example.net/data");
+    let first = server.send(get(&target, &[])).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let mut body = first.into_body().into_data_stream();
+    let first_chunk = body.next().await.expect("first chunk").expect("bytes");
+    assert!(!first_chunk.is_empty());
+
+    let cleared = server.send(post("/_api/clear-cache", &[])).await;
+    assert_eq!(cleared.status(), StatusCode::OK);
+
+    let mut remaining = 0usize;
+    while let Some(chunk) = body.next().await {
+        remaining += chunk.expect("chunk").len();
+    }
+    assert_eq!(first_chunk.len() + remaining, 20);
+
+    let stats = response_json(server.send(get("/_api/stats", &[])).await).await;
+    assert_eq!(stats["cache"]["entries"], 0);
+    assert_eq!(stats["cache"]["pendingReservedBytes"], 0);
+    assert_eq!(stats["concurrency"]["totalCount"], 0);
+
+    let second = server.send(get(&target, &[])).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(second.into_body(), usize::MAX)
+        .await
+        .expect("second body");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "stale stream must not repopulate cache after clear"
+    );
 }
 
 #[tokio::test]
@@ -924,16 +1061,72 @@ async fn logging_webhook_redacts_sensitive_values_and_errors() {
     );
     logger.flush_buffer();
 
+    // 热重载后被替换的旧日志器（在途请求仍可能持有）销毁时应刷新剩余缓冲。
+    let drop_secret = concat!("dropBuffer", "Secret654");
+    let dropped_logger = ciao_cors::observability::logging::Logger::new(false, Some(&webhook_url));
+    dropped_logger.log_request(ciao_cors::observability::logging::RequestLog {
+        method: "GET",
+        url: &format!("https://example.com/drop?token={drop_secret}"),
+        proxy_url: None,
+        status_code: 200,
+        response_time_ms: Some(1),
+        client_ip: Some("203.0.113.1"),
+        user_agent: Some("agent/1.0"),
+        outcome: None,
+    });
+    drop(dropped_logger);
+
+    // 停机清理路径：flush_and_wait 返回时最后一批日志必须已投递。
+    let awaited_secret = concat!("awaitFlush", "Secret987");
+    let awaited_logger = ciao_cors::observability::logging::Logger::new(false, Some(&webhook_url));
+    awaited_logger.log_request(ciao_cors::observability::logging::RequestLog {
+        method: "GET",
+        url: &format!("https://example.com/awaited?token={awaited_secret}"),
+        proxy_url: None,
+        status_code: 200,
+        response_time_ms: Some(1),
+        client_ip: Some("203.0.113.1"),
+        user_agent: Some("agent/1.0"),
+        outcome: None,
+    });
+    awaited_logger.flush_and_wait(Duration::from_secs(2)).await;
+    {
+        let payloads = received.lock().unwrap().clone();
+        let serialized = serde_json::to_string(&payloads).expect("serialize");
+        assert!(
+            serialized.contains("awaited"),
+            "flush_and_wait must await webhook delivery: {serialized}"
+        );
+        assert!(
+            !serialized.contains(awaited_secret),
+            "awaited logger secret leaked: {serialized}"
+        );
+    }
+    drop(awaited_logger);
+
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         let count = received.lock().unwrap().len();
-        if count >= 2 {
+        if count >= 3 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let payloads = received.lock().unwrap().clone();
+    assert!(
+        payloads.len() >= 3,
+        "expected dropped logger flush payload, got {}: {payloads:?}",
+        payloads.len()
+    );
     let serialized = serde_json::to_string(&payloads).expect("serialize");
+    assert!(
+        !serialized.contains(drop_secret),
+        "dropped logger secret leaked: {serialized}"
+    );
+    assert!(
+        serialized.contains("drop"),
+        "dropped logger buffered entry was not flushed: {serialized}"
+    );
     assert!(
         !serialized.contains(sample_value),
         "secret leaked: {serialized}"

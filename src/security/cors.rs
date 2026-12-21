@@ -6,7 +6,7 @@ use http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
     ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, VARY,
 };
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderValue};
 
 use crate::config::Config;
 
@@ -168,14 +168,6 @@ pub fn build_preflight_headers(
     }
 
     headers
-}
-
-/// 判断响应头名称是否会被 `build_cors_headers` 剥离（供后续代理阶段复用）。
-pub fn is_stripped_response_header(name: &HeaderName, config: &Config) -> bool {
-    let lower = name.as_str().to_ascii_lowercase();
-    lower.starts_with("access-control-")
-        || BASE_SKIP_RESPONSE_HEADERS.contains(&lower.as_str())
-        || (!config.forward_set_cookie && (lower == "set-cookie" || lower == "set-cookie2"))
 }
 
 #[cfg(test)]

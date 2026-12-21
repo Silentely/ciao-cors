@@ -119,6 +119,21 @@ fn is_private_ipv6(ip: Ipv6Addr) -> bool {
     if segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 {
         return true; // 100::/64
     }
+    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+        return true; // 64:ff9b:1::/48（RFC 8215 本地 NAT64 前缀）
+    }
+    if segments[0] == 0x2001 && segments[1] == 0x0000 {
+        return true; // 2001::/32（Teredo 隧道，内嵌 IPv4）
+    }
+    if segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0 {
+        return true; // 2001:2::/48（基准测试保留前缀）
+    }
+    if (segments[0] & 0xffc0) == 0xfec0 {
+        return true; // fec0::/10（已废弃 site-local）
+    }
+    if segments[0] == 0x3fff && (segments[1] & 0xf000) == 0 {
+        return true; // 3fff::/20（文档保留前缀）
+    }
 
     false
 }
@@ -159,6 +174,23 @@ fn ipv6_prefix_matches(target: Ipv6Addr, cidr: Ipv6Addr, prefix: u32) -> bool {
     (u128::from_be_bytes(target.octets()) & mask) == (u128::from_be_bytes(cidr.octets()) & mask)
 }
 
+/// 将 IPv4-mapped / IPv4-translated IPv6 归一化为 IPv4，便于与 IPv4 IP/CIDR 规则比较。
+fn canonicalize_ip(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            if segments[..4].iter().all(|&segment| segment == 0)
+                && segments[4] == 0xffff
+                && segments[5] == 0
+            {
+                return IpAddr::V4(embedded_ipv4(segments[6], segments[7]));
+            }
+            v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4)
+        }
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
 /// 校验目标 IP 是否匹配单条 IP / CIDR / `*` 规则（同时支持 IPv4 与 IPv6）。
 pub fn matches_ip_rule(ip: &str, rule: &str) -> bool {
     let target = clean_ip(ip);
@@ -166,9 +198,10 @@ pub fn matches_ip_rule(ip: &str, rule: &str) -> bool {
     if target.is_empty() || rule.is_empty() {
         return false;
     }
-    if rule == "*" || rule == target {
+    if rule == "*" {
         return true;
     }
+    let target_ip = parse_ip_literal(&target).map(canonicalize_ip);
 
     if let Some((cidr_raw, prefix_raw)) = rule.split_once('/') {
         if prefix_raw.is_empty()
@@ -180,42 +213,34 @@ pub fn matches_ip_rule(ip: &str, rule: &str) -> bool {
         let Ok(prefix) = prefix_raw.parse::<u32>() else {
             return false;
         };
-        let cidr = clean_ip(cidr_raw);
+        let Some(target_ip) = target_ip else {
+            return false;
+        };
+        let Some(cidr_ip) = parse_ip_literal(&clean_ip(cidr_raw)).map(canonicalize_ip) else {
+            return false;
+        };
 
-        if let (Some(target_v4), Some(cidr_v4)) =
-            (parse_ipv4_strict(&target), parse_ipv4_strict(&cidr))
-        {
-            if prefix > 32 {
-                return false;
+        return match (target_ip, cidr_ip) {
+            (IpAddr::V4(target_v4), IpAddr::V4(cidr_v4)) => {
+                if prefix > 32 {
+                    return false;
+                }
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                (u32::from(target_v4) & mask) == (u32::from(cidr_v4) & mask)
             }
-            let mask = if prefix == 0 {
-                0u32
-            } else {
-                u32::MAX << (32 - prefix)
-            };
-            return (u32::from(target_v4) & mask) == (u32::from(cidr_v4) & mask);
-        }
-
-        if let (Some(target_v6), Some(cidr_v6)) =
-            (parse_ipv6_strict(&target), parse_ipv6_strict(&cidr))
-        {
-            return ipv6_prefix_matches(target_v6, cidr_v6, prefix);
-        }
-
-        return false;
+            (IpAddr::V6(target_v6), IpAddr::V6(cidr_v6)) => {
+                ipv6_prefix_matches(target_v6, cidr_v6, prefix)
+            }
+            _ => false,
+        };
     }
 
-    if let (Some(target_v4), Some(rule_v4)) = (parse_ipv4_strict(&target), parse_ipv4_strict(&rule))
-    {
-        return target_v4 == rule_v4;
-    }
-
-    if let (Some(target_v6), Some(rule_v6)) = (parse_ipv6_strict(&target), parse_ipv6_strict(&rule))
-    {
-        return target_v6 == rule_v6;
-    }
-
-    false
+    let rule_ip = parse_ip_literal(&rule).map(canonicalize_ip);
+    target_ip.is_some() && target_ip == rule_ip
 }
 
 /// 校验给定 IP 是否与 IP / CIDR 列表匹配。
@@ -226,8 +251,25 @@ pub fn is_trusted_ip(ip: &str, rules: &[String]) -> bool {
     rules.iter().any(|rule| matches_ip_rule(ip, rule))
 }
 
-fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers.get(name).and_then(|value| value.to_str().ok())
+fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?;
+    let mut combined = String::from_utf8_lossy(first.as_bytes()).into_owned();
+    for value in values {
+        combined.push_str(", ");
+        combined.push_str(&String::from_utf8_lossy(value.as_bytes()));
+    }
+    Some(combined)
+}
+
+/// 规范化客户端 IP：去掉方括号/大小写差异，并把 IPv4-mapped IPv6
+/// （如双栈监听得到的 `::ffff:10.0.0.1`）还原为 IPv4，确保命中 IP/CIDR 规则。
+fn normalize_client_ip(raw: &str) -> String {
+    let cleaned = clean_ip(raw);
+    if let Some(address) = parse_ip_literal(&cleaned) {
+        return canonicalize_ip(address).to_string();
+    }
+    raw.trim().to_string()
 }
 
 /// 解析客户端真实 IP。
@@ -239,35 +281,22 @@ pub fn resolve_client_ip(
     headers: &HeaderMap,
     trusted_proxies: &[String],
 ) -> String {
-    let peer_ip = peer
-        .map(|value| value.to_ascii_lowercase())
-        .map(|value| {
-            let mut cleaned = value.as_str();
-            if let Some(rest) = cleaned.strip_prefix('[') {
-                cleaned = rest;
-            }
-            if let Some(rest) = cleaned.strip_suffix(']') {
-                cleaned = rest;
-            }
-            cleaned.to_string()
-        })
-        .unwrap_or_default();
+    let peer_ip = peer.map(normalize_client_ip).unwrap_or_default();
 
     if peer_ip.is_empty() {
         if let Some(value) =
             header_text(headers, "cf-connecting-ip").filter(|value| !value.is_empty())
         {
-            return value.to_string();
+            return normalize_client_ip(&value);
         }
         if let Some(value) = header_text(headers, "x-real-ip").filter(|value| !value.is_empty()) {
-            return value.to_string();
+            return normalize_client_ip(&value);
         }
         if let Some(first) = header_text(headers, "x-forwarded-for")
-            .and_then(|value| value.split(',').next())
-            .map(str::trim)
+            .and_then(|value| value.split(',').next().map(|part| part.trim().to_string()))
             .filter(|value| !value.is_empty())
         {
-            return first.to_string();
+            return normalize_client_ip(&first);
         }
         return "127.0.0.1".to_string();
     }
@@ -276,28 +305,26 @@ pub fn resolve_client_ip(
         if let Some(value) =
             header_text(headers, "cf-connecting-ip").filter(|value| !value.is_empty())
         {
-            return value.trim().to_string();
+            return normalize_client_ip(&value);
         }
         if let Some(value) = header_text(headers, "x-real-ip").filter(|value| !value.is_empty()) {
-            return value.trim().to_string();
+            return normalize_client_ip(&value);
         }
         if let Some(value) =
             header_text(headers, "x-forwarded-for").filter(|value| !value.is_empty())
         {
-            let forwarded: Vec<&str> = value
+            let forwarded: Vec<String> = value
                 .split(',')
                 .map(str::trim)
                 .filter(|item| !item.is_empty())
+                .map(normalize_client_ip)
                 .collect();
             for ip in forwarded.iter().rev() {
                 if !is_trusted_ip(ip, trusted_proxies) {
-                    return (*ip).to_string();
+                    return ip.clone();
                 }
             }
-            return forwarded
-                .first()
-                .map(|ip| (*ip).to_string())
-                .unwrap_or(peer_ip);
+            return forwarded.first().cloned().unwrap_or(peer_ip);
         }
     }
 
@@ -365,6 +392,16 @@ mod tests {
             "ff02::1",
             "2001:db8::1",
             "100::1",
+            "64:ff9b:1::1",
+            "64:ff9b:1:7f00:1::",
+            "fec0::1",
+            "fefc::1",
+            "2001::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2001:2::1",
+            "2001:2:0:ffff::1",
+            "3fff::1",
+            "3fff:fff::1",
             "::ffff:127.0.0.1",
             "::ffff:192.168.1.1",
             "::ffff:0:127.0.0.1",
@@ -421,6 +458,9 @@ mod tests {
             "[2001:db8::abcd]",
             &rules(&["2001:db8::/32"])
         ));
+        assert!(is_trusted_ip("::ffff:10.0.0.1", &rules(&["10.0.0.0/8"])));
+        assert!(is_trusted_ip("::ffff:0:10.0.0.1", &rules(&["10.0.0.0/8"])));
+        assert!(matches_ip_rule("::ffff:203.0.113.9", "203.0.113.0/24"));
     }
 
     #[test]
@@ -432,6 +472,63 @@ mod tests {
         assert!(!matches_ip_rule("1.2.3.4", "::/0"));
         assert!(matches_ip_rule("1.2.3.4", "0.0.0.0/0"));
         assert!(matches_ip_rule("::1", "::/0"));
+    }
+
+    #[test]
+    fn ipv4_mapped_peers_and_forwarded_headers_are_canonicalized() {
+        let trusted = vec!["10.0.0.0/8".to_string()];
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("::ffff:203.0.113.7"),
+        );
+        assert_eq!(
+            resolve_client_ip(Some("::ffff:10.0.0.1"), &headers, &trusted),
+            "203.0.113.7"
+        );
+        assert_eq!(
+            resolve_client_ip(Some("[::FFFF:10.0.0.1]"), &headers, &trusted),
+            "203.0.113.7"
+        );
+        assert_eq!(
+            resolve_client_ip(Some("::ffff:0:10.0.0.1"), &headers, &trusted),
+            "203.0.113.7"
+        );
+
+        let mut cf_headers = HeaderMap::new();
+        cf_headers.insert(
+            "cf-connecting-ip",
+            HeaderValue::from_static("::ffff:198.51.100.9"),
+        );
+        assert_eq!(
+            resolve_client_ip(Some("10.0.0.1"), &cf_headers, &trusted),
+            "198.51.100.9"
+        );
+    }
+
+    #[test]
+    fn multiple_forwarded_header_lines_are_combined_in_order() {
+        let trusted = vec!["10.0.0.0/8".to_string()];
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", HeaderValue::from_static("10.0.0.9"));
+        headers.append("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+        assert_eq!(
+            resolve_client_ip(Some("10.0.0.1"), &headers, &trusted),
+            "198.51.100.7"
+        );
+    }
+
+    #[test]
+    fn non_utf8_trusted_proxy_headers_do_not_fall_back_to_peer_ip() {
+        let trusted = vec!["10.0.0.0/8".to_string()];
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cf-connecting-ip",
+            HeaderValue::from_bytes(b"\xff-token").expect("obs-text header value"),
+        );
+        let client = resolve_client_ip(Some("10.0.0.1"), &headers, &trusted);
+        assert_ne!(client, "10.0.0.1");
+        assert!(client.contains('\u{FFFD}'), "{client}");
     }
 
     #[test]

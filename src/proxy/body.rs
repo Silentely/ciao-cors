@@ -4,6 +4,7 @@
 //! chunked/流式实时累加同时生效，恰好等于上限允许，超过立即中止。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use bytes::Bytes;
@@ -13,10 +14,13 @@ use http::{HeaderMap, Method};
 
 use crate::limits::body_budget::{BodyBudget, BodyBudgetPermit};
 
+const DEFAULT_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodyReadError {
     TooLarge { max: usize },
     BudgetExceeded,
+    TimedOut,
     ReadFailed,
 }
 
@@ -27,6 +31,7 @@ impl BodyReadError {
                 format!("Request body too large. Maximum size: {max} bytes")
             }
             Self::BudgetExceeded => "Request body memory budget exceeded".to_string(),
+            Self::TimedOut => "Request body timeout".to_string(),
             Self::ReadFailed => "Proxy error".to_string(),
         }
     }
@@ -94,6 +99,29 @@ pub async fn process_request_body(
     max_body_size: usize,
     budget: &Arc<BodyBudget>,
 ) -> Result<Option<RequestData>, BodyReadError> {
+    process_request_body_with_timeout(
+        body,
+        headers,
+        method,
+        max_body_size,
+        budget,
+        DEFAULT_BODY_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+/// 读取并校验请求体，逐块等待超时由 `idle_timeout` 约束。
+///
+/// 预算按实际收到的字节增量预留，不按未验证的 `Content-Length` 预占，
+/// 避免空连接耗尽全局预算；多块合并期间临时按 2x 计入合并峰值。
+pub async fn process_request_body_with_timeout(
+    body: Body,
+    headers: &HeaderMap,
+    method: &Method,
+    max_body_size: usize,
+    budget: &Arc<BodyBudget>,
+    idle_timeout: Duration,
+) -> Result<Option<RequestData>, BodyReadError> {
     if !method_has_body(method) {
         return Ok(None);
     }
@@ -111,23 +139,19 @@ pub async fn process_request_body(
 
     let mut reserved_body_bytes = 0usize;
     let mut permit: Option<BodyBudgetPermit> = None;
-    if let Some(size) = declared_size
-        && size > 0
-    {
-        let size = usize::try_from(size).map_err(|_| BodyReadError::BudgetExceeded)?;
-        permit = Some(
-            budget
-                .try_reserve(size)
-                .ok_or(BodyReadError::BudgetExceeded)?,
-        );
-        reserved_body_bytes = size;
-    }
 
     let mut stream = body.into_data_stream();
     let mut chunks: Vec<Bytes> = Vec::new();
     let mut total_bytes = 0usize;
 
-    while let Some(item) = stream.next().await {
+    loop {
+        let item = match tokio::time::timeout(idle_timeout, stream.next()).await {
+            Ok(item) => item,
+            Err(_) => return Err(BodyReadError::TimedOut),
+        };
+        let Some(item) = item else {
+            break;
+        };
         let chunk = item.map_err(|_| BodyReadError::ReadFailed)?;
         if chunk.is_empty() {
             continue;
@@ -169,10 +193,15 @@ pub async fn process_request_body(
     let bytes = if chunks.len() == 1 {
         chunks.pop().expect("single chunk")
     } else {
+        // 合并前临时按 total_bytes 再预留一份，覆盖 chunks 与新连续缓冲区峰值。
+        let merge_permit = budget
+            .try_reserve(total_bytes)
+            .ok_or(BodyReadError::BudgetExceeded)?;
         let mut buffer = Vec::with_capacity(total_bytes);
         for chunk in chunks {
             buffer.extend_from_slice(&chunk);
         }
+        drop(merge_permit);
         Bytes::from(buffer)
     };
 
@@ -184,10 +213,14 @@ pub async fn process_request_body(
 
 #[cfg(test)]
 mod tests {
-    use super::{BodyReadError, parse_content_length, process_request_body};
+    use super::{
+        BodyReadError, parse_content_length, process_request_body,
+        process_request_body_with_timeout,
+    };
     use crate::limits::body_budget::BodyBudget;
     use axum::body::Body;
     use bytes::Bytes;
+    use futures_util::StreamExt;
     use futures_util::stream;
     use http::header::CONTENT_LENGTH;
     use http::{HeaderMap, HeaderValue, Method};
@@ -304,6 +337,79 @@ mod tests {
             BodyReadError::BudgetExceeded
         );
         assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn declared_content_length_is_not_pre_reserved_before_bytes_arrive() {
+        let budget = BodyBudget::new(20);
+        let headers = headers_with_length("80");
+        let accepted = process_request_body(
+            Body::from(vec![b'a'; 10]),
+            &headers,
+            &Method::POST,
+            100,
+            &budget,
+        )
+        .await
+        .expect("actual bytes within budget")
+        .expect("body present");
+        assert_eq!(accepted.bytes().len(), 10);
+        assert_eq!(budget.used(), 10);
+        drop(accepted);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn stalled_request_body_times_out_and_releases_budget() {
+        let budget = BodyBudget::new(10);
+        let stalled = Body::from_stream(
+            stream::iter(vec![
+                Ok::<Bytes, io::Error>(Bytes::from_static(b"abc")),
+                Ok(Bytes::from_static(b"def")),
+            ])
+            .then(|item| async move {
+                if item.as_ref().is_ok_and(|bytes| bytes.as_ref() == b"def") {
+                    std::future::pending::<()>().await;
+                }
+                item
+            }),
+        );
+        let result = process_request_body_with_timeout(
+            stalled,
+            &HeaderMap::new(),
+            &Method::POST,
+            100,
+            &budget,
+            std::time::Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), BodyReadError::TimedOut);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_merge_accounts_for_transient_double_budget() {
+        let make_body = || {
+            Body::from_stream(stream::iter(vec![
+                Ok::<Bytes, io::Error>(Bytes::from(vec![b'a'; 30])),
+                Ok(Bytes::from(vec![b'b'; 30])),
+            ]))
+        };
+
+        let tight = BodyBudget::new(100);
+        let rejected =
+            process_request_body(make_body(), &HeaderMap::new(), &Method::POST, 1000, &tight).await;
+        assert_eq!(rejected.unwrap_err(), BodyReadError::BudgetExceeded);
+        assert_eq!(tight.used(), 0);
+
+        let enough = BodyBudget::new(120);
+        let accepted =
+            process_request_body(make_body(), &HeaderMap::new(), &Method::POST, 1000, &enough)
+                .await
+                .expect("merge within 2x budget")
+                .expect("body present");
+        assert_eq!(accepted.bytes().len(), 60);
+        assert_eq!(enough.used(), 60);
     }
 
     #[tokio::test]

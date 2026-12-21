@@ -1,12 +1,11 @@
 //! 上游代理：reqwest 客户端 + DNS 钉住 + 手动重定向 + 幂等重试。
 //!
 //! 安全基线：
-//! - rustls（ring 提供者）TLS，根证书来自系统平台 + 显式额外根；保留原始目标
+//! - rustls（aws-lc-rs 提供者）+ 系统平台根证书；保留原始目标
 //!   Host 头、SNI 与证书校验，禁止关闭证书/主机名校验。
 //! - 自定义 `reqwest::dns::Resolve` 把 `DnsVerifier` 校验通过的地址钉到连接层。
 //! - `redirect = none` 手动逐跳，每跳重新执行完整安全校验；幂等重试最多 2 次。
 
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -19,8 +18,8 @@ use reqwest::redirect::Policy;
 use crate::config::{CompiledConfig, Config};
 use crate::error::ProxyError;
 use crate::security::dns::{
-    DnsCheck, DnsVerifier, REASON_PRIVATE_IP_CANDIDATE, REASON_PRIVATE_IP_LITERAL,
-    REASON_RESOLUTION_FAILED,
+    DnsCheck, DnsVerifier, PinnedHostResolver, REASON_PRIVATE_IP_CANDIDATE,
+    REASON_PRIVATE_IP_LITERAL, REASON_RESOLUTION_FAILED, pinned_socket_addrs,
 };
 use crate::security::hostname::{is_header_exempt_domain, resolve_target_hostname};
 use crate::security::validator::{
@@ -35,6 +34,17 @@ const RETRYABLE_STATUS: &[u16] = &[502, 503, 504, 429];
 const MAX_REDIRECTS: usize = 5;
 const MAX_RETRIES: usize = 2;
 const RETRY_DELAYS: &[Duration] = &[Duration::from_millis(100), Duration::from_millis(300)];
+const CROSS_ORIGIN_CREDENTIAL_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "cookie2",
+    "token",
+    "x-access-token",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+];
 
 /// 把安全校验通过的 IP 钉到 reqwest 解析层的解析器。
 struct PinnedResolver {
@@ -46,27 +56,29 @@ impl Resolve for PinnedResolver {
         let hostname = name.as_str().to_string();
         let verifier = self.verifier.clone();
         Box::pin(async move {
-            let addresses = match verifier.verify(&hostname).await {
-                DnsCheck::Safe(addresses) => addresses,
-                _ => {
-                    return Err::<Addrs, BoxError>(
-                        "DNS resolution result rejected by security policy".into(),
-                    );
-                }
-            };
-            Ok(Box::new(
-                addresses
-                    .into_iter()
-                    .map(|address| SocketAddr::new(address, 0)),
-            ))
+            let addresses = verifier
+                .resolve_for_connect(hostname)
+                .await
+                .map_err(|_| BoxError::from("DNS resolution result rejected by security policy"))?;
+            let addrs: Addrs = Box::new(pinned_socket_addrs(addresses).into_iter());
+            Ok(addrs)
         })
     }
 }
 
 pub fn build_http_client(verifier: DnsVerifier) -> Result<reqwest::Client, String> {
+    build_http_client_with_resolver(PinnedResolver { verifier })
+}
+
+/// 使用给定 DNS 解析器构建上游客户端，集中维护安全与传输选项。
+/// 测试通过替换解析器复用同一组选项，避免测试客户端与生产行为漂移。
+pub fn build_http_client_with_resolver<R>(resolver: R) -> Result<reqwest::Client, String>
+where
+    R: Resolve + 'static,
+{
     // reqwest 内置 rustls 默认提供者（aws-lc-rs），无需手动安装。
     reqwest::Client::builder()
-        .dns_resolver(PinnedResolver { verifier })
+        .dns_resolver(resolver)
         .no_proxy()
         .redirect(Policy::none())
         .no_gzip()
@@ -74,8 +86,8 @@ pub fn build_http_client(verifier: DnsVerifier) -> Result<reqwest::Client, Strin
         .no_deflate()
         .no_zstd()
         .http1_only()
-        .pool_idle_timeout(Duration::from_secs(600))
-        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(4)
         .build()
         .map_err(|error| format!("build http client: {error}"))
 }
@@ -152,7 +164,6 @@ pub async fn perform_proxy(
     } = request;
     let is_idempotent = idempotent;
     let timeout = Duration::from_millis(config.timeout);
-    let max_attempts = if is_idempotent { MAX_RETRIES + 1 } else { 1 };
     let mut attempt = 0;
 
     loop {
@@ -178,22 +189,30 @@ pub async fn perform_proxy(
                 Err(error) => break Err(error),
             };
 
-            // 重定向检测
-            let location = response
-                .headers()
-                .get(http::header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string);
+            // 重定向检测：空 Location 按普通响应返回；无法解码的 Location fail-closed。
             let status = response.status().as_u16();
+            let location = if REDIRECT_STATUS.contains(&status) {
+                match response.headers().get(http::header::LOCATION) {
+                    Some(value) => {
+                        let value = value.to_str().map_err(|_| {
+                            ProxyError::redirect_blocked("Redirect blocked: Invalid Location")
+                        })?;
+                        (!value.trim().is_empty()).then(|| value.to_string())
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
 
-            if REDIRECT_STATUS.contains(&status)
-                && let Some(location) = location
-            {
+            if let Some(location) = location {
                 if redirects >= MAX_REDIRECTS {
                     return Err(ProxyError::too_many_redirects());
                 }
                 redirects += 1;
 
+                // 释放上一跳 response 及其连接/缓冲，再执行可能较慢的 DNS 校验。
+                drop(response);
                 let next_url = match validate_redirect_target(
                     &location,
                     &current_url,
@@ -208,13 +227,13 @@ pub async fn perform_proxy(
                     Err(error) => return Err(error),
                 };
 
-                // 跨 Origin 剥离凭据
+                // 跨 Origin 剥离凭据（与认可的鉴权头集合保持一致）
                 let prev_origin = origin_of(&current_url);
                 let next_origin = origin_of(&next_url);
                 if prev_origin != next_origin {
-                    current_headers.remove(http::header::AUTHORIZATION);
-                    current_headers.remove(http::header::COOKIE);
-                    current_headers.remove("proxy-authorization");
+                    for header in CROSS_ORIGIN_CREDENTIAL_HEADERS {
+                        current_headers.remove(*header);
+                    }
                 }
 
                 // 方法转换
@@ -234,6 +253,12 @@ pub async fn perform_proxy(
 
             // 幂等可重试状态
             if is_idempotent && attempt < MAX_RETRIES && RETRYABLE_STATUS.contains(&status) {
+                if config.enable_logging {
+                    crate::observability::logging::console_error(format!(
+                        "Attempt {} failed with status {status}, retrying...",
+                        attempt + 1
+                    ));
+                }
                 break Err(ProxyError::upstream_connection_with(
                     format!("upstream returned {status}"),
                     "Upstream connection failed",
@@ -246,11 +271,15 @@ pub async fn perform_proxy(
             Ok(response) => return Ok((response, current_method)),
             Err(error) => {
                 if is_idempotent && attempt < MAX_RETRIES && error.retryable() {
+                    if config.enable_logging {
+                        crate::observability::logging::console_error(format!(
+                            "Attempt {} failed: {}, retrying...",
+                            attempt + 1,
+                            error.public_message()
+                        ));
+                    }
                     tokio::time::sleep(RETRY_DELAYS[attempt]).await;
                     attempt += 1;
-                    if attempt >= max_attempts {
-                        return Err(error);
-                    }
                     continue;
                 }
                 return Err(error);

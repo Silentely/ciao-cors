@@ -1,12 +1,16 @@
 //! 结构化脱敏日志与 Webhook 投递。
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::io::Write;
+use std::sync::{Mutex, OnceLock, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
 
-use super::time::{iso8601_now, unix_millis};
+use crate::util::decode_uri_component_lenient;
+
+use super::time::iso8601_now;
 
 const SENSITIVE_QUERY_PARAMS: &[&str] = &[
     "key",
@@ -25,11 +29,84 @@ const MAX_BUFFER_SIZE: usize = 100;
 const FLUSH_BATCH_SIZE: usize = 10;
 const FLUSH_INTERVAL_MS: u64 = 30_000;
 const MAX_SANITIZE_DEPTH: usize = 8;
+const WEBHOOK_QUEUE_CAPACITY: usize = 256;
+const CONSOLE_QUEUE_CAPACITY: usize = 1024;
 
-struct FlaggedWriter {
-    enable_console: bool,
-    webhook_url: Option<String>,
-    client: Option<reqwest::Client>,
+enum WebhookMessage {
+    Payload(String),
+    Flush(oneshot::Sender<()>),
+}
+
+enum ConsoleMessage {
+    Line { stderr: bool, text: String },
+    Flush(std_mpsc::Sender<()>),
+}
+
+struct ConsoleSink {
+    tx: std_mpsc::SyncSender<ConsoleMessage>,
+}
+
+fn console_sink() -> Option<&'static ConsoleSink> {
+    static SINK: OnceLock<Option<ConsoleSink>> = OnceLock::new();
+    SINK.get_or_init(|| {
+        let (tx, rx) = std_mpsc::sync_channel::<ConsoleMessage>(CONSOLE_QUEUE_CAPACITY);
+        std::thread::Builder::new()
+            .name("ciao-cors-console".to_string())
+            .spawn(move || {
+                while let Ok(message) = rx.recv() {
+                    match message {
+                        ConsoleMessage::Line { stderr, text } => {
+                            if stderr {
+                                let _ = writeln!(std::io::stderr().lock(), "{text}");
+                            } else {
+                                let _ = writeln!(std::io::stdout().lock(), "{text}");
+                            }
+                        }
+                        ConsoleMessage::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(ConsoleSink { tx })
+    })
+    .as_ref()
+}
+
+fn emit_console(stdout: bool, text: String) {
+    let Some(sink) = console_sink() else {
+        if stdout {
+            println!("{text}");
+        } else {
+            eprintln!("{text}");
+        }
+        return;
+    };
+    // 队列满时丢弃控制台日志而非阻塞 Tokio worker；Webhook 路径仍有独立有界队列。
+    let _ = sink.tx.try_send(ConsoleMessage::Line {
+        stderr: !stdout,
+        text,
+    });
+}
+
+fn flush_console_blocking(timeout: Duration) {
+    let Some(sink) = console_sink() else {
+        return;
+    };
+    let (ack_tx, ack_rx) = std_mpsc::channel();
+    if sink.tx.try_send(ConsoleMessage::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(timeout);
+    }
+}
+
+/// 供停机清理等待控制台写线程刷新（短超时，不阻塞事件循环）。
+pub async fn flush_console(timeout: Duration) {
+    let _ = tokio::task::spawn_blocking(move || flush_console_blocking(timeout)).await;
+}
+
+pub(crate) fn console_error(text: impl Into<String>) {
+    emit_console(false, text.into());
 }
 
 struct BufferState {
@@ -38,7 +115,8 @@ struct BufferState {
 }
 
 pub struct Logger {
-    flags: FlaggedWriter,
+    enable_console: bool,
+    webhook_tx: Option<mpsc::Sender<WebhookMessage>>,
     buffer: Mutex<BufferState>,
 }
 
@@ -55,22 +133,38 @@ pub struct RequestLog<'a> {
 
 impl Logger {
     pub fn new(enable_console: bool, webhook_url: Option<&str>) -> Self {
-        let client = if webhook_url.is_some() {
-            reqwest::Client::builder()
+        let webhook_tx = webhook_url.and_then(|url| {
+            let client = reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(5))
                 .build()
-                .ok()
-        } else {
-            None
-        };
+                .ok()?;
+            let handle = tokio::runtime::Handle::try_current().ok()?;
+            let (tx, mut rx) = mpsc::channel::<WebhookMessage>(WEBHOOK_QUEUE_CAPACITY);
+            let url = url.to_string();
+            handle.spawn(async move {
+                while let Some(message) = rx.recv().await {
+                    match message {
+                        WebhookMessage::Payload(payload) => {
+                            let _ = client
+                                .post(&url)
+                                .header("content-type", "application/json")
+                                .body(payload)
+                                .send()
+                                .await;
+                        }
+                        WebhookMessage::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+            Some(tx)
+        });
         Self {
-            flags: FlaggedWriter {
-                enable_console,
-                webhook_url: webhook_url.map(str::to_string),
-                client,
-            },
+            enable_console,
+            webhook_tx,
             buffer: Mutex::new(BufferState {
                 buffer: VecDeque::new(),
                 last_flush: Instant::now(),
@@ -79,7 +173,7 @@ impl Logger {
     }
 
     fn enabled(&self) -> bool {
-        self.flags.enable_console || self.flags.webhook_url.is_some()
+        self.enable_console || self.webhook_tx.is_some()
     }
 
     pub fn log_request(&self, record: RequestLog<'_>) {
@@ -89,46 +183,48 @@ impl Logger {
         let timestamp = iso8601_now();
         let sanitized_url = sanitize_url(record.url);
         let sanitized_proxy_url = record.proxy_url.map(sanitize_url);
-        let sanitized_ua = record.user_agent.map(sanitize_user_agent);
 
-        let mut log_data = serde_json::Map::new();
-        log_data.insert("timestamp".into(), Value::String(timestamp.clone()));
-        log_data.insert("method".into(), Value::String(record.method.to_string()));
-        log_data.insert("url".into(), Value::String(sanitized_url.clone()));
-        if let Some(proxy_url) = &sanitized_proxy_url {
-            log_data.insert("proxyUrl".into(), Value::String(proxy_url.clone()));
-        }
-        log_data.insert("statusCode".into(), json!(record.status_code));
-        if let Some(response_time) = record.response_time_ms {
-            log_data.insert("responseTime".into(), json!(response_time));
-        }
-        if let Some(outcome) = record.outcome {
-            log_data.insert("outcome".into(), Value::String(outcome.to_string()));
-        }
-        log_data.insert(
-            "userAgent".into(),
-            sanitized_ua.map(Value::String).unwrap_or(Value::Null),
-        );
-        log_data.insert(
-            "ip".into(),
-            Value::String(record.client_ip.unwrap_or("unknown").to_string()),
-        );
-
-        if self.flags.enable_console {
-            println!(
-                "[{timestamp}] {} {} -> {} ({}) {}ms {}",
-                record.method,
-                sanitized_url,
-                sanitized_proxy_url.as_deref().unwrap_or("-"),
-                record.status_code,
-                record
-                    .response_time_ms
-                    .map_or_else(|| "-".to_string(), |value| value.to_string()),
-                record.outcome.unwrap_or(""),
+        if self.enable_console {
+            emit_console(
+                true,
+                format!(
+                    "[{timestamp}] {} {} -> {} ({}) {}ms {}",
+                    record.method,
+                    sanitized_url,
+                    sanitized_proxy_url.as_deref().unwrap_or("-"),
+                    record.status_code,
+                    record
+                        .response_time_ms
+                        .map_or_else(|| "-".to_string(), |value| value.to_string()),
+                    record.outcome.unwrap_or(""),
+                ),
             );
         }
 
-        if self.flags.webhook_url.is_some() {
+        if self.webhook_tx.is_some() {
+            let sanitized_ua = record.user_agent.map(sanitize_user_agent);
+            let mut log_data = serde_json::Map::new();
+            log_data.insert("timestamp".into(), Value::String(timestamp));
+            log_data.insert("method".into(), Value::String(record.method.to_string()));
+            log_data.insert("url".into(), Value::String(sanitized_url));
+            if let Some(proxy_url) = &sanitized_proxy_url {
+                log_data.insert("proxyUrl".into(), Value::String(proxy_url.clone()));
+            }
+            log_data.insert("statusCode".into(), json!(record.status_code));
+            if let Some(response_time) = record.response_time_ms {
+                log_data.insert("responseTime".into(), json!(response_time));
+            }
+            if let Some(outcome) = record.outcome {
+                log_data.insert("outcome".into(), Value::String(outcome.to_string()));
+            }
+            log_data.insert(
+                "userAgent".into(),
+                sanitized_ua.map(Value::String).unwrap_or(Value::Null),
+            );
+            log_data.insert(
+                "ip".into(),
+                Value::String(record.client_ip.unwrap_or("unknown").to_string()),
+            );
             let serialized = Value::Object(log_data).to_string();
             let should_flush = {
                 let mut state = self
@@ -174,79 +270,82 @@ impl Logger {
             "requestId": request_id,
             "timestamp": timestamp,
         });
-        let log_data = json!({
-            "timestamp": timestamp,
-            "level": "ERROR",
-            "message": sanitized_message,
-            "context": context,
-        });
-        if self.flags.enable_console {
-            eprintln!("[{timestamp}] ERROR: {sanitized_message} {context}");
+        if self.enable_console {
+            emit_console(
+                false,
+                format!("[{timestamp}] ERROR: {sanitized_message} {context}"),
+            );
         }
-        if self.flags.webhook_url.is_some() {
-            self.spawn_post(log_data.to_string());
+        if self.webhook_tx.is_some() {
+            let log_data = json!({
+                "timestamp": timestamp,
+                "level": "ERROR",
+                "message": sanitized_message,
+                "context": context,
+            });
+            self.enqueue_payload(log_data.to_string());
         }
     }
 
     /// 将缓冲日志合并为 `{ "logs": [...] }` 发送（与旧实现一致）。
     pub fn flush_buffer(&self) {
-        let Some(webhook_url) = self.flags.webhook_url.as_deref() else {
+        let Some(payload) = self.drain_buffer_payload() else {
             return;
         };
+        self.enqueue_payload(payload);
+    }
+
+    /// 停机时刷新缓冲，并等待 Webhook 队列处理完（短超时）。
+    pub async fn flush_and_wait(&self, timeout: Duration) {
+        if let Some(payload) = self.drain_buffer_payload()
+            && let Some(tx) = &self.webhook_tx
+        {
+            let _ = tokio::time::timeout(timeout, tx.send(WebhookMessage::Payload(payload))).await;
+        }
+        let Some(tx) = &self.webhook_tx else {
+            return;
+        };
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if tokio::time::timeout(timeout, tx.send(WebhookMessage::Flush(ack_tx)))
+            .await
+            .is_ok()
+        {
+            let _ = tokio::time::timeout(timeout, ack_rx).await;
+        }
+    }
+
+    fn drain_buffer_payload(&self) -> Option<String> {
+        self.webhook_tx.as_ref()?;
         let logs: Vec<String> = {
             let mut state = self
                 .buffer
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.buffer.is_empty() {
-                return;
+                return None;
             }
             state.last_flush = Instant::now();
             state.buffer.drain(..).collect()
         };
-        let payload = json!({ "logs": logs }).to_string();
-        let Some(client) = self.flags.client.clone() else {
-            return;
-        };
-        let url = webhook_url.to_string();
-        spawn_fire_and_forget(async move {
-            let _ = client
-                .post(url)
-                .header("content-type", "application/json")
-                .body(payload)
-                .send()
-                .await;
-        });
+        Some(json!({ "logs": logs }).to_string())
+    }
+
+    fn enqueue_payload(&self, payload: String) {
+        if let Some(tx) = &self.webhook_tx {
+            // 有界队列满时丢弃新负载，避免错误洪峰下无界累积任务/内存。
+            let _ = tx.try_send(WebhookMessage::Payload(payload));
+        }
     }
 
     pub fn cleanup(&self) {
         self.flush_buffer();
     }
-
-    fn spawn_post(&self, payload: String) {
-        let Some(webhook_url) = self.flags.webhook_url.clone() else {
-            return;
-        };
-        let Some(client) = self.flags.client.clone() else {
-            return;
-        };
-        spawn_fire_and_forget(async move {
-            let _ = client
-                .post(webhook_url)
-                .header("content-type", "application/json")
-                .body(payload)
-                .send()
-                .await;
-        });
-    }
 }
 
-fn spawn_fire_and_forget<F>(future: F)
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(future);
+impl Drop for Logger {
+    fn drop(&mut self) {
+        // 旧运行时快照可能在热重载后仍被在途请求持有；销毁前兜底刷新其日志缓冲。
+        self.flush_buffer();
     }
 }
 
@@ -261,6 +360,47 @@ fn has_scheme(url: &str) -> bool {
 
 pub fn sanitize_url(url: &str) -> String {
     sanitize_url_depth(url, 0)
+}
+
+/// 对任意位置出现的 `//<userinfo>@`（绝对 URL、协议相对 URL、嵌套目标路径等）
+/// 统一将其中的 userinfo 整体替换为 `***`。
+fn mask_userinfo_occurrences(input: &str) -> String {
+    const STOP: &[u8] = b"/?#\\ \t\r\n\"'<>";
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut scan = 0usize;
+    let mut copied = 0usize;
+
+    while scan + 2 <= bytes.len() {
+        if bytes[scan] == b'/' && bytes[scan + 1] == b'/' {
+            let userinfo_start = scan + 2;
+            let mut cursor = userinfo_start;
+            let mut at_position = None;
+            while cursor < bytes.len() {
+                let byte = bytes[cursor];
+                if byte == b'@' {
+                    at_position = Some(cursor);
+                    break;
+                }
+                if STOP.contains(&byte) {
+                    break;
+                }
+                cursor += 1;
+            }
+            if let Some(at_position) = at_position
+                && at_position > userinfo_start
+            {
+                output.push_str(&input[copied..userinfo_start]);
+                output.push_str("***");
+                copied = at_position;
+                scan = at_position + 1;
+                continue;
+            }
+        }
+        scan += 1;
+    }
+    output.push_str(&input[copied..]);
+    output
 }
 
 fn sanitize_url_depth(url: &str, depth: usize) -> String {
@@ -279,6 +419,14 @@ fn sanitize_url_depth(url: &str, depth: usize) -> String {
         // 解析失败时 fail-closed，避免畸形 URL 中的敏感参数或编码目标原样落入日志。
         return "***".to_string();
     };
+
+    // URL userinfo（尤其 `user:password@`）同样属于凭据，绝不原样写入日志。
+    if !parsed.username().is_empty() || parsed.password().is_some_and(|value| !value.is_empty()) {
+        let _ = parsed.set_username("***");
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some("***"));
+        }
+    }
 
     if let Some(raw_query) = parsed.query().map(str::to_string) {
         let sanitized_query = sanitize_query_string(&raw_query, depth);
@@ -306,9 +454,9 @@ fn sanitize_url_depth(url: &str, depth: usize) -> String {
         {
             rendered.replace_range(position..position + raw_path.len(), &sanitized_path);
         }
-        rendered
+        mask_userinfo_occurrences(&rendered)
     } else {
-        format!("{sanitized_path}{query_suffix}")
+        mask_userinfo_occurrences(&format!("{sanitized_path}{query_suffix}"))
     }
 }
 
@@ -337,14 +485,25 @@ fn sanitize_query_string(raw_query: &str, depth: usize) -> String {
 }
 
 fn sanitize_query_value(key: &str, value: &str, depth: usize) -> String {
-    let lower = key.to_ascii_lowercase();
-    if SENSITIVE_QUERY_PARAMS.contains(&lower.as_str()) {
-        "***".to_string()
-    } else if lower == "url" {
-        sanitize_url_depth(value, depth + 1)
-    } else {
-        value.to_string()
+    let mut decoded_key = key.to_string();
+    for round in 0..=MAX_SANITIZE_DEPTH {
+        let lower = decoded_key.to_ascii_lowercase();
+        if SENSITIVE_QUERY_PARAMS.contains(&lower.as_str()) {
+            return "***".to_string();
+        }
+        if lower == "url" {
+            return sanitize_url_depth(value, depth + 1);
+        }
+        if round == MAX_SANITIZE_DEPTH {
+            break;
+        }
+        let next = decode_uri_component_lenient(&decoded_key);
+        if next == decoded_key {
+            break;
+        }
+        decoded_key = next;
     }
+    mask_userinfo_occurrences(value)
 }
 
 /// 处理如 `token%3Dsecret` / `a=1&token=secret` 这类把分隔符编码进键名的绕过写法。
@@ -359,7 +518,7 @@ fn expand_embedded_query_pair(
         if has_separator {
             break;
         }
-        let next = percent_decode_lossy(&decoded);
+        let next = decode_uri_component_lenient(&decoded);
         if next == decoded {
             break;
         }
@@ -401,8 +560,34 @@ fn sanitize_fragment(fragment: &str, depth: usize) -> String {
     if depth > MAX_SANITIZE_DEPTH {
         return "***".to_string();
     }
-    let decoded = percent_decode_lossy(fragment);
+    fragment
+        .split('#')
+        .map(|segment| sanitize_fragment_segment(segment, depth))
+        .collect::<Vec<_>>()
+        .join("#")
+}
+
+fn sanitize_fragment_segment(segment: &str, depth: usize) -> String {
+    if depth > MAX_SANITIZE_DEPTH {
+        return "***".to_string();
+    }
+    if segment.is_empty() {
+        return String::new();
+    }
+    let decoded = decode_uri_component_lenient(segment);
+    if decoded.contains('#') {
+        return sanitize_fragment(&decoded, depth + 1);
+    }
     let lower = decoded.to_ascii_lowercase();
+    if decoded.contains("://") || decoded.starts_with("//") {
+        let target = if decoded.starts_with("//") {
+            format!("https:{decoded}")
+        } else {
+            decoded
+        };
+        return sanitize_url_depth(&target, depth + 1);
+    }
+
     let query_like = decoded.contains('?')
         || decoded.contains('=')
         || decoded.contains('&')
@@ -410,10 +595,23 @@ fn sanitize_fragment(fragment: &str, depth: usize) -> String {
         || lower.contains("%26")
         || lower.contains("%3f");
     if !query_like {
-        return fragment.to_string();
+        return segment.to_string();
     }
     if let Some((prefix, query)) = decoded.split_once('?') {
-        format!("{prefix}?{}", sanitize_query_string(query, depth + 1))
+        let lower_prefix = prefix.to_ascii_lowercase();
+        let query_like_prefix = prefix.contains('=')
+            || prefix.contains('&')
+            || lower_prefix.contains("%3d")
+            || lower_prefix.contains("%26");
+        let sanitized_prefix = if query_like_prefix {
+            sanitize_query_string(prefix, depth + 1)
+        } else {
+            prefix.to_string()
+        };
+        format!(
+            "{sanitized_prefix}?{}",
+            sanitize_query_string(query, depth + 1)
+        )
     } else {
         sanitize_query_string(&decoded, depth + 1)
     }
@@ -421,11 +619,12 @@ fn sanitize_fragment(fragment: &str, depth: usize) -> String {
 
 /// 对错误日志文本做防御性脱敏：URL/查询片段递归脱敏，并遮蔽文本中出现的 IPv4 字面量。
 fn sanitize_log_message(message: &str) -> String {
-    message
+    let sanitized = message
         .split_whitespace()
         .map(sanitize_message_token)
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    mask_userinfo_occurrences(&sanitized)
 }
 
 fn sanitize_message_token(token: &str) -> String {
@@ -483,47 +682,21 @@ fn sanitize_nested_target_path(path: &str, depth: usize) -> String {
         if !current.contains('%') {
             return path.to_string();
         }
-        let decoded = percent_decode_lossy(&current);
+        let decoded = decode_uri_component_lenient(&current);
         if decoded == current {
             return path.to_string();
         }
-        if decoded.contains("://") || decoded.contains('?') || decoded.contains('#') {
+        if decoded.contains("://")
+            || decoded.contains('?')
+            || decoded.contains('#')
+            || (decoded.contains("//") && decoded.contains('@'))
+        {
             return sanitize_url_depth(&decoded, depth + 1);
         }
         current = decoded;
     }
     // 超过最大解码层数仍未识别为普通路径：返回固定掩码，避免更深层隐藏的敏感参数泄露。
     "***".to_string()
-}
-
-/// 宽松 percent-decode（日志脱敏用）；非法转义按原字节保留，UTF-8 非法序列替换。
-fn percent_decode_lossy(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let (Some(high), Some(low)) =
-                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-        {
-            output.push((high << 4) | low);
-            index += 3;
-            continue;
-        }
-        output.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&output).into_owned()
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// 脱敏 UA 中长度 ≥32 的连续 token（字母数字、下划线、连字符）。
@@ -551,11 +724,6 @@ fn flush_user_agent_token(token: &mut String, output: &mut String) {
         output.push_str(token);
     }
     token.clear();
-}
-
-/// 供统计/测试使用的当前毫秒时间。
-pub fn now_ms() -> u64 {
-    unix_millis()
 }
 
 #[cfg(test)]
@@ -677,6 +845,75 @@ mod tests {
         let malformed = sanitize_url(&format!("http://[bad/path?{query_name}={secret}"));
         assert_eq!(malformed, "***", "malformed URLs must fail closed");
         assert!(!malformed.contains(secret));
+    }
+
+    #[test]
+    fn sanitizes_url_userinfo_and_fragment_query_prefix_secrets() {
+        let userinfo =
+            sanitize_url("https://alice:topsecret@example.com/path?ok=1#token=fragSecret?keep=1");
+        assert!(!userinfo.contains("alice"), "{userinfo}");
+        assert!(!userinfo.contains("topsecret"), "{userinfo}");
+        assert!(!userinfo.contains("fragSecret"), "{userinfo}");
+        assert!(
+            userinfo.contains("***") || userinfo.contains("%2A%2A%2A"),
+            "{userinfo}"
+        );
+        assert!(userinfo.contains("keep=1"), "{userinfo}");
+
+        let nested =
+            sanitize_url("http://localhost:3000/?url=https%3A%2F%2Fbob%3Apw123%40example.com%2Fx");
+        assert!(!nested.contains("bob"), "{nested}");
+        assert!(!nested.contains("pw123"), "{nested}");
+
+        let fragment_amp = sanitize_url("https://example.com/a#ok=1&token=hidden?keep=1");
+        assert!(!fragment_amp.contains("hidden"), "{fragment_amp}");
+        assert!(fragment_amp.contains("ok=1"), "{fragment_amp}");
+    }
+
+    #[test]
+    fn masks_userinfo_in_protocol_relative_paths_queries_fragments_and_errors() {
+        let secret = concat!("alice", ":", "XYZ");
+        let inputs = [
+            "//alice:XYZ@example.com/path".to_string(),
+            "/https://alice:XYZ@example.com/path".to_string(),
+            "/https%3A%2F%2Falice%3AXYZ%40example.com/path".to_string(),
+            "/https%253A%252F%252Falice%253AXYZ%2540example.com/path".to_string(),
+            "/https://alice%3AXYZ%40example.com/path".to_string(),
+            "http://localhost:3000/?url=//alice:XYZ@example.com/path".to_string(),
+            "http://localhost:3000/?url=https%253A%252F%252Falice%253AXYZ%2540example.com%2Fpath"
+                .to_string(),
+            "https://example.com/#https://alice:XYZ@example.com/path".to_string(),
+            "https://example.com/#//alice:XYZ@example.com/path".to_string(),
+        ];
+        for input in inputs {
+            let sanitized = sanitize_url(&input);
+            assert!(!sanitized.contains("alice"), "{input} -> {sanitized}");
+            assert!(!sanitized.contains("XYZ"), "{input} -> {sanitized}");
+            assert!(sanitized.contains("***"), "{input} -> {sanitized}");
+        }
+
+        let message =
+            "upstream failed //alice:XYZ@example.com/path and /https://alice:XYZ@x.test/a";
+        let sanitized = sanitize_log_message(message);
+        assert!(!sanitized.contains(secret), "{sanitized}");
+        assert!(!sanitized.contains("alice"), "{sanitized}");
+        assert!(sanitized.contains("***"));
+    }
+
+    #[test]
+    fn sanitizes_double_encoded_keys_and_nested_urls() {
+        let sanitized = sanitize_url(
+            "https://example.com/p?%2574oken=doubleKeySecret&%2575rl=https%253A%252F%252Finner.example%252F%253Ftoken%253DnestedSecret",
+        );
+        assert!(
+            !sanitized.contains("doubleKeySecret"),
+            "double-encoded token key leaked: {sanitized}"
+        );
+        assert!(
+            !sanitized.contains("nestedSecret"),
+            "double-encoded nested url leaked: {sanitized}"
+        );
+        assert!(sanitized.contains("***") || sanitized.contains("%2A%2A%2A"));
     }
 
     #[test]

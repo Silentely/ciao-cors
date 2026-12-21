@@ -42,6 +42,30 @@ pub fn decode_uri_component(input: &str) -> Result<String, UriEncodingError> {
     String::from_utf8(out).map_err(|_| UriEncodingError)
 }
 
+/// 宽松百分号解码：合法 `%HH` 解码，非法 escape 按原字节保留，最后做 UTF-8 lossy。
+///
+/// 用于安全匹配/日志脱敏；与严格的 [`decode_uri_component`] 不同，
+/// 单个畸形 `%ZZ` 不会阻止其余编码内容被检查。
+pub fn decode_uri_component_lenient(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            output.push((high << 4) | low);
+            index += 3;
+            continue;
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
 fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -53,7 +77,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_uri_component;
+    use super::{decode_uri_component, decode_uri_component_lenient};
 
     #[test]
     fn decodes_utf8_and_reserved_characters() {
@@ -63,6 +87,16 @@ mod tests {
         );
         assert_eq!(decode_uri_component("%E4%B8%AD%E6%96%87").unwrap(), "中文");
         assert_eq!(decode_uri_component("plain text").unwrap(), "plain text");
+    }
+
+    #[test]
+    fn lenient_decoder_preserves_invalid_escapes_and_decodes_rest() {
+        assert_eq!(decode_uri_component_lenient("%ZZ.m%33u8"), "%ZZ.m3u8");
+        assert_eq!(
+            decode_uri_component_lenient("https%3A%2F%2Fgooglevideo%2Ecom"),
+            "https://googlevideo.com"
+        );
+        assert_eq!(decode_uri_component_lenient("%E4%B8%AD%E6%96%87"), "中文");
     }
 
     #[test]

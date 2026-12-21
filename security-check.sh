@@ -155,10 +155,13 @@ check_service_security() {
     print_status "info" "检查服务安全性"
     print_separator
     if command -v systemctl &>/dev/null && systemctl is-active --quiet "$SERVICE_NAME"; then
-        local service_user
+        local service_user dynamic_user
         service_user=$(systemctl show "$SERVICE_NAME" --property=User --value 2>/dev/null || true)
-        if [[ -z "$service_user" || "$service_user" == "root" ]]; then
-            print_status "warning" "服务以 root 用户运行，建议创建专用低权限用户"
+        dynamic_user=$(systemctl show "$SERVICE_NAME" --property=DynamicUser --value 2>/dev/null || true)
+        if [[ "$dynamic_user" == "yes" ]]; then
+            print_status "success" "服务以 systemd DynamicUser 非 root 身份运行"
+        elif [[ -z "$service_user" || "$service_user" == "root" ]]; then
+            print_status "warning" "服务以 root 用户运行，建议创建专用低权限用户或启用 DynamicUser"
         else
             print_status "success" "服务以非 root 用户运行 ($service_user)"
         fi

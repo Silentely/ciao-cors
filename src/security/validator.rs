@@ -5,7 +5,7 @@ use url::Url;
 use crate::config::{CompiledConfig, Config};
 use crate::security::hostname::{fix_url, normalize_hostname};
 use crate::security::ip::is_trusted_ip;
-use crate::util::decode_uri_component;
+use crate::util::decode_uri_component_lenient;
 
 pub const RESTRICTED_DOMAINS: &[&str] = &[
     "localhost",
@@ -27,7 +27,6 @@ pub const RESTRICTED_PORTS: &[u16] = &[
 #[derive(Debug, Clone)]
 pub struct ParsedTarget {
     pub target_url: Url,
-    pub normalized_url: String,
     pub hostname: String,
 }
 
@@ -79,10 +78,8 @@ pub fn validate_target_syntax(raw_url: &str) -> Result<ParsedTarget, String> {
         return Err("Access to restricted ports is not allowed".to_string());
     }
 
-    let normalized_url = target_url.to_string();
     Ok(ParsedTarget {
         target_url,
-        normalized_url,
         hostname,
     })
 }
@@ -102,20 +99,42 @@ pub fn find_blocked_keyword(
         return None;
     }
 
-    let mut candidates = Vec::with_capacity(3);
+    let mut candidates = Vec::with_capacity(8);
     let mut current = url.to_lowercase();
     candidates.push(current.clone());
     for _ in 0..MAX_KEYWORD_DECODE_ROUNDS {
-        match decode_uri_component(&current) {
-            Ok(decoded) => {
-                let lowered = decoded.to_lowercase();
-                if lowered == current {
-                    break;
-                }
-                candidates.push(lowered.clone());
-                current = lowered;
+        let decoded = decode_uri_component_lenient(&current).to_lowercase();
+        if decoded == current {
+            break;
+        }
+        if !candidates.contains(&decoded) {
+            candidates.push(decoded.clone());
+        }
+        current = decoded;
+    }
+
+    // 补充 URL/IDNA 规范化候选：全角字母、表意句点等会被 URL 解析器映射为 ASCII 主机名，
+    // 仅检查原始字符串会让 `googlevideo。com` 绕过 ASCII 关键字规则。
+    if let Ok(parsed) = Url::parse(&fix_url(url)) {
+        if let Some(host) = parsed.host_str() {
+            let host = host.to_lowercase();
+            if !candidates.contains(&host) {
+                candidates.push(host);
             }
-            Err(_) => break,
+        }
+        let mut current = parsed.to_string().to_lowercase();
+        if !candidates.contains(&current) {
+            candidates.push(current.clone());
+        }
+        for _ in 0..MAX_KEYWORD_DECODE_ROUNDS {
+            let decoded = decode_uri_component_lenient(&current).to_lowercase();
+            if decoded == current {
+                break;
+            }
+            if !candidates.contains(&decoded) {
+                candidates.push(decoded.clone());
+            }
+            current = decoded;
         }
     }
 
@@ -371,6 +390,11 @@ mod tests {
             "malformed percent escapes fall back to raw lowercase URL"
         );
         assert_eq!(
+            find_blocked_keyword("https://example.com/%ZZ.m%33u8", &config, &compiled),
+            Some(".M3U8".to_string()),
+            "malformed escape must not prevent decoding the remaining encoded keyword"
+        );
+        assert_eq!(
             find_blocked_keyword(
                 "https://cdn.example.com/%2547ooglevideo.com/videoplayback",
                 &config,
@@ -387,6 +411,24 @@ mod tests {
             ),
             Some(".M3U8".to_string()),
             "double-encoded mixed-case keyword must still match"
+        );
+        assert_eq!(
+            find_blocked_keyword(
+                "https://googlevideo%E3%80%82com/videoplayback",
+                &config,
+                &compiled
+            ),
+            Some("GoogLeVideo.com".to_string()),
+            "IDNA ideographic full stop host must not bypass keyword blocking"
+        );
+        assert_eq!(
+            find_blocked_keyword(
+                "https://ｇｏｏｇｌｅｖｉｄｅｏ．ｃｏｍ/videoplayback",
+                &config,
+                &compiled
+            ),
+            Some("GoogLeVideo.com".to_string()),
+            "full-width IDNA host must not bypass keyword blocking"
         );
 
         let (disabled, disabled_compiled) = test_config(&[

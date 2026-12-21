@@ -269,16 +269,30 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+DynamicUser=yes
 WorkingDirectory=${INSTALL_DIR}
 EnvironmentFile=-${CONFIG_FILE}
 ExecStart=${BINARY_PATH}
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
+LimitNPROC=4096
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=full
+ProtectSystem=strict
 ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
@@ -523,8 +537,12 @@ modify_config() {
 
 set_config_key() {
     local key=$1 value=$2
+    local escaped_value=$value
+    escaped_value=${escaped_value//\\/\\\\}
+    escaped_value=${escaped_value//&/\\&}
+    escaped_value=${escaped_value//|/\\|}
     if grep -qE "^${key}=" "$CONFIG_FILE" 2>/dev/null; then
-        sed -i "s|^${key}=.*|${key}=${value}|" "$CONFIG_FILE"
+        sed -i "s|^${key}=.*|${key}=${escaped_value}|" "$CONFIG_FILE"
     else
         echo "${key}=${value}" >> "$CONFIG_FILE"
     fi
@@ -610,25 +628,45 @@ backup_config() {
 # ==================== 运维 / 诊断 ====================
 
 health_check() {
-    local port host
+    local port host probe_host probe_display expected response
     port=$(config_value PORT 3000)
     host=$(config_value HOST 0.0.0.0)
+    probe_host="127.0.0.1"
+    [[ "$host" != "0.0.0.0" && "$host" != "::" && -n "$host" ]] && probe_host="$host"
+    probe_host="${probe_host#[}"
+    probe_host="${probe_host%]}"
+    if [[ "$probe_host" == *:* ]]; then
+        probe_display="[${probe_host}]"
+    else
+        probe_display="$probe_host"
+    fi
     if [[ -x "$BINARY_PATH" ]]; then
-        PORT="$port" HOST="$host" "$BINARY_PATH" healthcheck
+        PORT="$port" HOST="$host" "$BINARY_PATH" healthcheck || return 1
+        # 额外核对 /health 返回的版本，避免旧进程占用端口导致假阳性。
+        expected=$("$BINARY_PATH" --version 2>/dev/null | awk '{print $2}')
+        response=$(curl -fsS --max-time 3 "http://${probe_display}:${port}/health" 2>/dev/null) || return 1
+        [[ -z "$expected" || "$response" == *"\"version\":\"${expected}\""* ]]
         return $?
     fi
-    local probe_host="127.0.0.1"
-    [[ "$host" != "0.0.0.0" && "$host" != "::" && -n "$host" ]] && probe_host="$host"
-    curl -fsS --max-time 3 "http://${probe_host}:${port}/health" >/dev/null
+    curl -fsS --max-time 3 "http://${probe_display}:${port}/health" >/dev/null
+}
+
+api_request() {
+    local port=$1 key=$2 path=$3
+    shift 3
+    local -a args=(-fsS)
+    if [[ -n "$key" ]]; then
+        args+=(-H "Authorization: Bearer ${key}")
+    fi
+    args+=("$@")
+    curl "${args[@]}" "http://127.0.0.1:${port}${path}"
 }
 
 reset_stats() {
     local port key
     port=$(config_value PORT 3000)
     key=$(config_value API_KEY "")
-    local url="http://127.0.0.1:${port}/_api/reset-stats"
-    [[ -n "$key" ]] && url="${url}?key=${key}"
-    if curl -fsS -X POST --max-time 5 "$url"; then
+    if api_request "$port" "$key" "/_api/reset-stats" -X POST --max-time 5; then
         echo
         print_status "success" "统计已重置"
     else
@@ -641,10 +679,8 @@ test_stats_function() {
     local port key
     port=$(config_value PORT 3000)
     key=$(config_value API_KEY "")
-    local url="http://127.0.0.1:${port}/_api/stats"
-    [[ -n "$key" ]] && url="${url}?key=${key}"
     local response
-    if response=$(curl -fsS --max-time 5 "$url"); then
+    if response=$(api_request "$port" "$key" "/_api/stats" --max-time 5); then
         echo "$response" | head -c 800
         echo
         print_status "success" "统计接口响应正常"
@@ -658,11 +694,9 @@ performance_monitor() {
     local port key interval=${1:-2}
     port=$(config_value PORT 3000)
     key=$(config_value API_KEY "")
-    local url="http://127.0.0.1:${port}/_api/stats"
-    [[ -n "$key" ]] && url="${url}?key=${key}"
     print_status "info" "按 Ctrl+C 退出监控"
     while true; do
-        if response=$(curl -fsS --max-time 3 "$url" 2>/dev/null); then
+        if response=$(api_request "$port" "$key" "/_api/stats" --max-time 3 2>/dev/null); then
             echo "[$(date '+%H:%M:%S')] $(echo "$response" | tr -d '\n' | grep -oE '"(totalRequests|concurrency|cache)":\{?[^}]*\}?' | head -4)"
         else
             echo "[$(date '+%H:%M:%S')] 服务不可用"
@@ -768,8 +802,16 @@ update_service() {
     fi
     if ! create_systemd_service >/dev/null 2>&1; then
         print_status "error" "更新 systemd 服务配置失败"
+        stop_service >/dev/null 2>&1 || true
         [[ $had_previous -eq 1 ]] && restore_current_binary
-        start_service >/dev/null 2>&1 || true
+        if [[ -n "$LAST_SERVICE_BACKUP" && -f "$LAST_SERVICE_BACKUP" ]]; then
+            cp "$LAST_SERVICE_BACKUP" "$SYSTEMD_SERVICE_FILE"
+            chmod 0644 "$SYSTEMD_SERVICE_FILE" 2>/dev/null || true
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+        if [[ $had_previous -eq 1 || -n "$LAST_SERVICE_BACKUP" ]]; then
+            start_service >/dev/null 2>&1 || true
+        fi
         rm -rf "$tmpdir"
         return $EXIT_SERVICE_ERROR
     fi
@@ -778,6 +820,11 @@ update_service() {
         if [[ $had_previous -eq 1 ]]; then
             stop_service >/dev/null 2>&1 || true
             restore_current_binary
+            if [[ -n "$LAST_SERVICE_BACKUP" && -f "$LAST_SERVICE_BACKUP" ]]; then
+                cp "$LAST_SERVICE_BACKUP" "$SYSTEMD_SERVICE_FILE"
+                chmod 0644 "$SYSTEMD_SERVICE_FILE" 2>/dev/null || true
+                systemctl daemon-reload >/dev/null 2>&1 || true
+            fi
             start_service || print_status "error" "旧版本启动也失败，请检查日志"
         elif [[ -n "$LAST_SERVICE_BACKUP" && -f "$LAST_SERVICE_BACKUP" ]]; then
             stop_service >/dev/null 2>&1 || true
@@ -830,9 +877,17 @@ uninstall_service() {
     print_status "success" "服务与二进制已卸载"
     print_status "info" "配置文件保留于: $CONFIG_FILE"
     print_status "info" "备份保留于: $BACKUP_DIR"
-    if confirm_action "是否同时删除配置文件与备份目录？此操作不可恢复"; then
+    local purge_config=0
+    if [[ "${DEPLOY_PURGE_CONFIG:-0}" == "1" ]]; then
+        purge_config=1
+    elif [[ "$DEPLOY_NON_INTERACTIVE" != "1" ]] && confirm_action "是否同时删除配置文件与备份目录？此操作不可恢复"; then
+        purge_config=1
+    fi
+    if [[ $purge_config -eq 1 ]]; then
         rm -rf "$CONFIG_DIR" "$BACKUP_DIR"
         print_status "success" "配置与备份已删除"
+    else
+        print_status "info" "配置与备份已保留（非交互模式不自动删除；如需清除请设置 DEPLOY_PURGE_CONFIG=1）"
     fi
 }
 
@@ -863,8 +918,23 @@ install_service() {
         print_status "warning" "端口 $port 已被其他进程占用，请检查"
     fi
     configure_firewall "$port"
+    if [[ $was_legacy -eq 1 ]]; then
+        # 迁移前停止旧 Deno 服务，避免旧进程占用端口让健康检查误判。
+        stop_service >/dev/null 2>&1 || true
+    fi
     create_systemd_service
     if ! start_service; then
+        if [[ $was_legacy -eq 1 ]]; then
+            print_status "error" "新版本启动失败，恢复旧版服务配置..."
+            stop_service >/dev/null 2>&1 || true
+            rm -f "$BINARY_PATH"
+            if [[ -n "$LAST_SERVICE_BACKUP" && -f "$LAST_SERVICE_BACKUP" ]]; then
+                cp "$LAST_SERVICE_BACKUP" "$SYSTEMD_SERVICE_FILE"
+                chmod 0644 "$SYSTEMD_SERVICE_FILE" 2>/dev/null || true
+                systemctl daemon-reload >/dev/null 2>&1 || true
+                start_service >/dev/null 2>&1 || print_status "error" "旧版服务恢复启动失败，请检查日志"
+            fi
+        fi
         return $EXIT_SERVICE_ERROR
     fi
     if [[ $was_legacy -eq 1 ]]; then

@@ -106,6 +106,27 @@ async fn ssrf_blocks_restricted_domains_ports_and_userinfo() {
 }
 
 #[tokio::test]
+async fn encoded_control_characters_are_blocked_before_upstream() {
+    let server = TestServer::new(&[("REQUIRE_HEADERS", "false"), ("ENABLE_LOGGING", "false")]);
+    let blocked_paths = [
+        "/http://example.com/%00",
+        "/http://example.com/%0D%0A",
+        "/http://example.com/%7F",
+        "/?url=http%3A%2F%2Fexample.com%2F%0D%0Ax",
+        "/?url=http%3A%2F%2Fexample.com%2F%00x",
+    ];
+    for path in blocked_paths {
+        let response = server.send(get(path, &[])).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(
+            response_json(response).await["message"],
+            "URL contains control characters",
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn allowed_domains_never_bypass_private_ip_blocking() {
     let server = TestServer::new(&[
         ("REQUIRE_HEADERS", "false"),

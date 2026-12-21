@@ -15,6 +15,7 @@ use ciao_cors::security::dns::{DnsVerifier, FnDnsResolver};
 use common::{
     TestServer, echo_request, get, post, request, response_json, response_text, target_uri,
 };
+use futures_util::StreamExt;
 use futures_util::stream;
 use serde_json::{Value, json};
 
@@ -73,6 +74,16 @@ async fn redirect_long() -> Response<Body> {
 
 async fn redirect_invalid() -> Response<Body> {
     redirect_response(302, "http://[::1")
+}
+
+async fn redirect_invalid_bytes() -> Response<Body> {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::FOUND;
+    response.headers_mut().insert(
+        LOCATION,
+        http::HeaderValue::from_bytes(b"/bad\xff").expect("raw location header"),
+    );
+    response
 }
 
 async fn redirect_ftp() -> Response<Body> {
@@ -401,11 +412,14 @@ async fn request_headers_are_filtered_and_defaults_added() {
         .send(get(
             &target_uri("http://example.com/echo"),
             &[
+                ("Host", "spoofed.example"),
                 ("Origin", "https://client.example"),
                 ("Authorization", "Bearer upstream-token"),
                 ("Cookie", "session=abc"),
                 ("X-Proxy-Key", "proxy-secret"),
                 ("Proxy-Authorization", "Bearer proxy-secret"),
+                ("Proxy-Authenticate", "Basic realm=x"),
+                ("Proxy-Connection", "keep-alive"),
                 ("X-Forwarded-For", "203.0.113.5"),
                 ("CF-Connecting-IP", "203.0.113.5"),
                 ("X-Forwarded-Host", "proxy.internal"),
@@ -415,6 +429,10 @@ async fn request_headers_are_filtered_and_defaults_added() {
                 ("CDN-Loop", "cdn.example.net"),
                 ("Connection", "X-Custom-Hop, Keep-Alive"),
                 ("X-Custom-Hop", "hop-value"),
+                ("Transfer-Encoding", "chunked"),
+                ("TE", "trailers"),
+                ("Trailer", "X-Trailer"),
+                ("Upgrade", "websocket"),
                 ("X-Business", "business-value"),
             ],
         ))
@@ -425,6 +443,8 @@ async fn request_headers_are_filtered_and_defaults_added() {
     for removed in [
         "x-proxy-key",
         "proxy-authorization",
+        "proxy-authenticate",
+        "proxy-connection",
         "x-forwarded-for",
         "cf-connecting-ip",
         "x-forwarded-host",
@@ -434,9 +454,18 @@ async fn request_headers_are_filtered_and_defaults_added() {
         "cdn-loop",
         "connection",
         "x-custom-hop",
+        "transfer-encoding",
+        "te",
+        "trailer",
+        "upgrade",
     ] {
         assert!(!headers.contains_key(removed), "{removed} must be stripped");
     }
+    assert_ne!(
+        headers.get("host").and_then(Value::as_str),
+        Some("spoofed.example"),
+        "client-supplied Host must not be forwarded"
+    );
     assert_eq!(
         headers.get("origin").and_then(Value::as_str),
         Some("https://client.example")
@@ -670,6 +699,9 @@ async fn redirects_cross_origin_strip_credentials_and_method_rules_apply() {
             &[
                 ("Authorization", "Bearer secret"),
                 ("Cookie", "session=abc"),
+                ("Token", "token-secret"),
+                ("X-Access-Token", "access-secret"),
+                ("X-Api-Key", "api-secret"),
                 ("X-Keep", "yes"),
             ],
         ))
@@ -681,6 +713,9 @@ async fn redirects_cross_origin_strip_credentials_and_method_rules_apply() {
     assert!(!headers.contains_key("authorization"));
     assert!(!headers.contains_key("cookie"));
     assert!(!headers.contains_key("proxy-authorization"));
+    assert!(!headers.contains_key("token"));
+    assert!(!headers.contains_key("x-access-token"));
+    assert!(!headers.contains_key("x-api-key"));
     assert_eq!(headers.get("x-keep").and_then(Value::as_str), Some("yes"));
 
     let same = server
@@ -689,6 +724,7 @@ async fn redirects_cross_origin_strip_credentials_and_method_rules_apply() {
             &[
                 ("Authorization", "Bearer secret"),
                 ("Cookie", "session=abc"),
+                ("X-Access-Token", "access-secret"),
             ],
         ))
         .await;
@@ -701,6 +737,10 @@ async fn redirects_cross_origin_strip_credentials_and_method_rules_apply() {
     assert_eq!(
         headers.get("cookie").and_then(Value::as_str),
         Some("session=abc")
+    );
+    assert_eq!(
+        headers.get("x-access-token").and_then(Value::as_str),
+        Some("access-secret")
     );
 
     // 303 将 POST 转为 GET，清空请求体并移除 Content-Type / Content-Encoding。
@@ -792,6 +832,10 @@ async fn redirect_limits_and_security_revalidation() {
                 .route("/to-keyword", axum::routing::any(redirect_keyword))
                 .route("/to-long", axum::routing::any(redirect_long))
                 .route("/to-invalid", axum::routing::any(redirect_invalid))
+                .route(
+                    "/to-invalid-bytes",
+                    axum::routing::any(redirect_invalid_bytes),
+                )
                 .route("/to-ftp", axum::routing::any(redirect_ftp))
                 .route(
                     "/to-disallowed",
@@ -868,6 +912,18 @@ async fn redirect_limits_and_security_revalidation() {
         "Redirect blocked: Invalid Location"
     );
 
+    let invalid_bytes = server
+        .send(get(
+            &target_uri("http://allowed.example.com/to-invalid-bytes"),
+            &[],
+        ))
+        .await;
+    assert_eq!(invalid_bytes.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_json(invalid_bytes).await["message"],
+        "Redirect blocked: Invalid Location"
+    );
+
     let ftp = server
         .send(get(&target_uri("http://allowed.example.com/to-ftp"), &[]))
         .await;
@@ -902,6 +958,50 @@ async fn redirect_limits_and_security_revalidation() {
             .as_str()
             .expect("message")
             .contains("URL too long")
+    );
+}
+
+#[tokio::test]
+async fn empty_redirect_location_is_returned_without_looping() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&calls);
+    let server = TestServer::with_mock_upstream(
+        &[
+            ("REQUIRE_HEADERS", "false"),
+            ("ENABLE_CACHE", "false"),
+            ("ENABLE_LOGGING", "false"),
+        ],
+        "127.0.0.1:40000",
+        move |router| {
+            let calls = Arc::clone(&calls_clone);
+            router.fallback(move || {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    redirect_response(302, "")
+                }
+            })
+        },
+    );
+
+    let response = server
+        .send(get(
+            &target_uri("http://empty-location.example.net/start"),
+            &[],
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("")
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "empty Location must not be treated as a redirect loop"
     );
 }
 
@@ -1350,7 +1450,7 @@ async fn request_body_read_failure_releases_budget_and_returns_error() {
             ("ENABLE_CACHE", "false"),
             ("ENABLE_LOGGING", "false"),
             ("MAX_BODY_SIZE", "1024"),
-            ("TOTAL_BODY_BUDGET_BYTES", "1024"),
+            ("TOTAL_BODY_BUDGET_BYTES", "4"),
         ],
         "127.0.0.1:40000",
         common::echo_upstream(),
@@ -1378,7 +1478,7 @@ async fn request_body_read_failure_releases_budget_and_returns_error() {
     );
     assert_eq!(stats["concurrency"]["activeIPs"], 0);
 
-    // 预算已释放，后续合法请求仍可成功。
+    // 预算已释放（3 + 2 <= 4），若失败路径泄漏 3 字节预算则本次会返回 503。
     let ok = server
         .send(request(
             Method::POST,
@@ -1389,6 +1489,66 @@ async fn request_body_read_failure_releases_budget_and_returns_error() {
         .await;
     assert_eq!(ok.status(), StatusCode::OK);
     assert_eq!(response_json(ok).await["body"], "ok");
+}
+
+#[tokio::test]
+async fn stalled_request_body_times_out_with_408_and_releases_resources() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&calls);
+    let server = TestServer::with_mock_upstream(
+        &[
+            ("REQUIRE_HEADERS", "false"),
+            ("ENABLE_CACHE", "false"),
+            ("ENABLE_LOGGING", "false"),
+            ("TIMEOUT", "40"),
+            ("MAX_BODY_SIZE", "100"),
+            ("TOTAL_BODY_BUDGET_BYTES", "8"),
+        ],
+        "127.0.0.1:40000",
+        move |router| {
+            let calls = Arc::clone(&calls_clone);
+            router.fallback(move |_request: axum::extract::Request| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    common::json_text_response(200, "ok")
+                }
+            })
+        },
+    );
+
+    let stalled = stream::once(async { Ok::<Bytes, io::Error>(Bytes::from_static(b"abc")) })
+        .chain(stream::pending::<Result<Bytes, io::Error>>());
+    let response = server
+        .send(request(
+            Method::POST,
+            &target_uri("http://stalled-body.example.net/upload"),
+            &[],
+            Body::from_stream(stalled),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(
+        response_json(response).await["message"],
+        "Request body timeout"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let stats = response_json(server.send(get("/_api/stats", &[])).await).await;
+    assert_eq!(stats["concurrency"]["totalCount"], 0);
+    assert_eq!(stats["concurrency"]["activeIPs"], 0);
+
+    // 超时后预算和并发许可均已释放，恰好等于预算的后续请求可成功。
+    let ok = server
+        .send(request(
+            Method::POST,
+            &target_uri("http://stalled-body.example.net/upload"),
+            &[],
+            Body::from("12345678"),
+        ))
+        .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1470,6 +1630,71 @@ async fn global_body_budget_rejects_concurrent_large_bodies_and_releases() {
         ))
         .await;
     assert_eq!(third.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn reload_updates_total_body_budget_limit() {
+    let server = TestServer::with_mock_upstream(
+        &[
+            ("REQUIRE_HEADERS", "false"),
+            ("ENABLE_CACHE", "false"),
+            ("ENABLE_LOGGING", "false"),
+            ("MAX_BODY_SIZE", "4096"),
+            ("TOTAL_BODY_BUDGET_BYTES", "1024"),
+        ],
+        "127.0.0.1:40000",
+        common::echo_upstream(),
+    );
+    let target = target_uri("http://budget-reload.example.net/upload");
+    let payload = "x".repeat(600);
+
+    let initial = server
+        .send(request(
+            Method::POST,
+            &target,
+            &[],
+            Body::from(payload.clone()),
+        ))
+        .await;
+    assert_eq!(initial.status(), StatusCode::OK);
+
+    server.set_env("TOTAL_BODY_BUDGET_BYTES", "100");
+    let reload_low = server.send(post("/_api/reload-config", &[])).await;
+    assert_eq!(reload_low.status(), StatusCode::OK);
+    let rejected = server
+        .send(request(
+            Method::POST,
+            &target,
+            &[],
+            Body::from(payload.clone()),
+        ))
+        .await;
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response_json(rejected).await["message"],
+        "Request body memory budget exceeded"
+    );
+
+    server.set_env("TOTAL_BODY_BUDGET_BYTES", "0");
+    let reload_unlimited = server.send(post("/_api/reload-config", &[])).await;
+    assert_eq!(reload_unlimited.status(), StatusCode::OK);
+    let unlimited = server
+        .send(request(
+            Method::POST,
+            &target,
+            &[],
+            Body::from(payload.clone()),
+        ))
+        .await;
+    assert_eq!(unlimited.status(), StatusCode::OK);
+
+    server.set_env("TOTAL_BODY_BUDGET_BYTES", "2048");
+    let reload_high = server.send(post("/_api/reload-config", &[])).await;
+    assert_eq!(reload_high.status(), StatusCode::OK);
+    let allowed = server
+        .send(request(Method::POST, &target, &[], Body::from(payload)))
+        .await;
+    assert_eq!(allowed.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -1877,15 +2102,34 @@ async fn dns_and_redirect_private_errors_do_not_leak_ips_in_responses_or_logs() 
         "IP leaked: {direct_message}"
     );
 
+    let redirect_dns_fail = server
+        .send(get(
+            &target_uri("http://allowed.example.net/redirect-dns-fail"),
+            &[],
+        ))
+        .await;
+    assert_eq!(redirect_dns_fail.status(), StatusCode::FORBIDDEN);
+    let redirect_dns_message = response_json(redirect_dns_fail).await["message"]
+        .as_str()
+        .expect("message")
+        .to_string();
+    assert!(
+        redirect_dns_message.starts_with("Redirect blocked:")
+            && redirect_dns_message.contains("could not be resolved"),
+        "{redirect_dns_message}"
+    );
+    assert!(!redirect_dns_message.contains("servfail"));
+    assert!(!redirect_dns_message.contains("10.0.0.5"));
+
     server.state().snapshot().logger.flush_buffer();
     let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline && received.lock().unwrap().len() < 2 {
+    while Instant::now() < deadline && received.lock().unwrap().len() < 3 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let payloads = received.lock().unwrap().clone();
     assert!(
-        payloads.len() >= 2,
-        "expected both DNS error logs, got {}: {payloads:?}",
+        payloads.len() >= 3,
+        "expected three DNS error logs, got {}: {payloads:?}",
         payloads.len()
     );
     let serialized = serde_json::to_string(&payloads).expect("serialize logs");
@@ -1897,5 +2141,14 @@ async fn dns_and_redirect_private_errors_do_not_leak_ips_in_responses_or_logs() 
         !serialized.contains("93.184.216.34"),
         "public candidate leaked in logs: {serialized}"
     );
+    assert!(
+        !serialized.contains("servfail"),
+        "resolver detail leaked in logs: {serialized}"
+    );
     assert!(serialized.contains("restricted private IP"));
+    assert!(serialized.contains("could not be resolved"));
+    assert!(
+        serialized.contains("\"requestId\":\"req-"),
+        "error logs should carry a non-null per-request id: {serialized}"
+    );
 }

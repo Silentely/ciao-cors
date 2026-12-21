@@ -141,7 +141,10 @@ pub fn handle_management_api(
                 return method_not_allowed_response(config, "POST");
             }
             match state.reload_config() {
-                Ok(_) => {
+                Ok(load) => {
+                    for warning in &load.warnings {
+                        eprintln!("{warning}");
+                    }
                     let profile = state.snapshot().config.resource_profile.as_str();
                     let payload = json!({
                         "success": true,

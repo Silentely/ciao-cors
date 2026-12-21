@@ -1,8 +1,7 @@
 #!/bin/bash
 
 # CIAO-CORS 版本更新脚本
-# Cargo.toml 是项目版本号的单一事实来源；本脚本同步更新锁文件、Dockerfile、
-# 部署/运维脚本与 README 中的版本引用。
+# Cargo.toml 是项目版本号的单一事实来源；本脚本同步更新锁文件、Dockerfile 与部署/运维脚本中的版本引用。
 
 set -euo pipefail
 

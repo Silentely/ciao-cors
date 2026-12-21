@@ -1,6 +1,6 @@
 # CIAO-CORS
 
-高性能、轻量、开箱即用的跨平台 CORS 跨域代理服务，使用 **Rust 原生实现**（axum + tokio + reqwest + rustls + hickory-resolver）。
+高性能、轻量、开箱即用的 CORS 跨域代理服务，使用 **Rust 原生实现**（axum + tokio + reqwest + rustls + hickory-resolver）。
 支持标准 **Docker 容器**、**Docker Compose**、各类容器平台、**Linux VPS 原生二进制/systemd** 以及直接从 Rust 源码构建运行。
 
 > 💖 **致谢与鸣谢**：
@@ -15,12 +15,12 @@
 
 - 🦀 **纯 Rust 原生单体服务**：单个可执行文件、单进程、异步非阻塞 I/O；无 Deno/Node.js/Python 等额外运行时依赖。
 - 🛡️ **严格 SSRF 与 DNS 重绑定防护**：使用 hickory-resolver 解析 A/AAAA 全量候选地址，所有候选必须通过私网/保留地址校验；自定义 reqwest 解析器把**已校验地址钉到连接层**，避免二次解析；DNS 失败 fail-closed。
-- 🔐 **TLS 安全**：基于 rustls 与系统平台根证书，保持原始 Host 头、SNI 与证书/主机名校验，不提供关闭校验的开关。
-- 🌊 **真正的流式转发与背压**：上游响应逐块转发；慢客户端通过背压自然约束上游读取；无无界缓冲/队列；客户端断开立即取消上游并释放并发许可。
-- ⏱️ **精确超时语义**：`TIMEOUT` 只限制等待上游响应头（含重定向尝试，不是 SSE 全生命周期）；`BODY_IDLE_TIMEOUT` 只计算普通响应等待下一数据块的空闲时间，SSE / NDJSON / multipart 流式响应例外。
-- 🔁 **手动重定向与安全重试**：逐跳重新执行 URL/关键字/SSRF/DNS/域名/豁免校验；跨 Origin 剥离凭据；303/302+POST 方法转换；307/308 重放已校验请求体；仅幂等请求（含 `Idempotency-Key`）最多重试 2 次（100ms/300ms）。
+- 🔐 **TLS 安全**：基于 rustls 与系统平台根证书，上游使用 HTTP/1.1，保持目标 Host 头、SNI 与证书/主机名校验，不提供关闭校验的开关。
+- 🌊 **真正的流式转发与背压**：上游响应逐块转发；慢客户端通过背压自然约束上游读取；响应流无无界缓冲/队列；客户端断开立即取消上游并释放并发许可。
+- ⏱️ **精确超时语义**：`TIMEOUT` 限制等待上游响应头（每次尝试共享期限，含重定向尝试，不是 SSE 全生命周期），同时限制读取客户端请求体每块等待（超时返回 `408 Request body timeout`）；`BODY_IDLE_TIMEOUT` 只计算普通响应等待下一数据块的空闲时间，SSE / NDJSON / multipart 流式响应例外。
+- 🔁 **手动重定向与安全重试**：逐跳重新执行 URL/关键字/SSRF/DNS/域名/豁免校验；跨 Origin 剥离凭据（Authorization/Cookie/Token/X-Access-Token/X-Api-Key 等）；303 或 301/302+POST 方法转换；307/308 重放已校验请求体；仅幂等请求（含 `Idempotency-Key`）最多重试 2 次（100ms/300ms）。
 - 📦 **双重有界 LRU 缓存**：同时限制条目数、总字节数、单条字节数与 TTL；Header/元数据计入内存预算；在途流式采集共享 2x 字节预算；Authorization/Cookie/no-cache/Set-Cookie/Vary:* /流式响应不入缓存；热重载/清理隔离旧实例。
-- 🧮 **全局请求体内存预算**：在单请求 `MAX_BODY_SIZE` 之外提供 `TOTAL_BODY_BUDGET_BYTES` 全局在途预算（RAII 释放），防止并发大请求体 OOM。
+- 🧮 **全局请求体内存预算**：在单请求 `MAX_BODY_SIZE` 之外提供 `TOTAL_BODY_BUDGET_BYTES` 全局在途预算（按实际到达字节增量预留，合并多块时瞬时峰值计入；RAII 释放），防止并发大请求体 OOM；请求体读取空闲超时沿用 `TIMEOUT`，超时返回 `408`。
 - 🧹 **脱敏日志**：日志与日志 Webhook 自动脱敏敏感查询参数（大小写不敏感、编码分隔符、嵌套 `?url=`、路径模式编码目标、fragment 与错误消息中的敏感值/IP）与长 User-Agent token；畸形 URL fail-closed；DNS/重定向错误只返回通用原因，不泄露具体解析 IP 或解析器内部细节。
 - 🎛️ **热重载与优雅停机**：不可变运行时快照原子替换；管理 API 与 SIGHUP 支持重载；SIGINT/SIGTERM 排空活跃连接，30 秒超时或第二次信号会强制取消在途请求/响应流并回收并发许可、缓存预留等资源。
 - 🐳 **多阶段精简镜像**：Rust builder → Debian slim 非 root 运行镜像；内置零外部网络依赖的本地健康检查命令（`ciao-cors healthcheck`）。
@@ -91,7 +91,7 @@ docker run -d --name ciao-cors --memory=128m \
 docker compose up -d
 ```
 
-`compose.yaml` 提供 standard（默认 `ciao-cors`，256MB 示例）与 low-memory（`--profile low-memory`，128MB 示例）配置。
+`compose.yaml` 提供 standard（默认 `ciao-cors`，256MB 示例）与 low-memory（`--profile low-memory`，128MB 示例）配置；启动低内存实例：`docker compose --profile low-memory up -d ciao-cors-low-memory`。
 
 ### 方案 C：Linux VPS 原生部署 / systemd
 
@@ -114,7 +114,11 @@ PORT=3000 HOST=0.0.0.0 ./target/release/ciao-cors
 
 # 本地健康检查命令（用于容器/探针）
 PORT=3000 ./target/release/ciao-cors healthcheck
+# 可用 HEALTHCHECK_HOST 覆盖探测地址；默认按 HOST（0.0.0.0→127.0.0.1、::/[::]→::1、未设置→127.0.0.1）
+HEALTHCHECK_HOST=127.0.0.1 PORT=3000 ./target/release/ciao-cors healthcheck
 ```
+
+`PORT` 解析与主服务配置保持一致（`parseInt` 语义）；`HEALTHCHECK_HOST` 仅影响 `healthcheck` 子命令；主机名（如 `localhost`）会解析并依次尝试所有 IPv4/IPv6 候选地址。
 
 ---
 
@@ -133,13 +137,13 @@ PORT=3000 ./target/release/ciao-cors healthcheck
 | `CONCURRENT_LIMIT` | `10` | `4` | 单 IP 并发许可上限 |
 | `TOTAL_CONCURRENT_LIMIT` | `1000` | `16` | 全局并发许可上限 |
 | `MAX_BODY_SIZE` | `10485760`（10 MiB） | `1048576`（1 MiB） | 单请求体字节上限 |
-| `TOTAL_BODY_BUDGET_BYTES` | `67108864`（64 MiB） | `8388608`（8 MiB） | 全局在途请求体预算；`0` 表示不限制（兼容旧行为）。与 `MAX_BODY_SIZE` 配合防止并发大请求体 OOM；超预算返回 `503` + `Retry-After` |
+| `TOTAL_BODY_BUDGET_BYTES` | `67108864`（64 MiB） | `8388608`（8 MiB） | 全局在途请求体预算（按实际到达字节增量计费，合并瞬时峰值计入）；`0` 表示不限制（兼容旧行为）。与 `MAX_BODY_SIZE` 配合防止并发大请求体 OOM；超预算返回 `503` + `Retry-After` |
 | `MAX_URL_LENGTH` | `2048` | 同左 | 目标 URL 长度上限 |
-| `TIMEOUT` | `30000` | 同左 | 等待上游响应头超时（毫秒，含重定向尝试；非 SSE 全生命周期） |
+| `TIMEOUT` | `30000` | 同左 | 等待上游响应头超时（毫秒，每次尝试共享期限，含重定向尝试；非 SSE 全生命周期）；同时作为读取客户端请求体块的等待超时（超时 `408 Request body timeout`） |
 | `BODY_IDLE_TIMEOUT` | `0` | 同左 | 普通响应等待下一数据块的空闲超时（毫秒）；`0` 关闭；SSE/NDJSON/multipart 例外 |
 | `API_KEY` | *(未设置)* | — | 管理 API 密钥（`Authorization: Bearer` 或 `?key=`） |
 | `PROXY_API_KEY` | *(未设置)* | — | 代理访问密钥（`X-Proxy-Key` / `Proxy-Authorization` / `?proxy_key=`） |
-| `TRUSTED_PROXIES` | *(未设置)* | — | 可信反向代理 IP/CIDR（仅对可信对端信任转发头） |
+| `TRUSTED_PROXIES` | *(未设置)* | — | 可信反向代理 IP/CIDR（仅对可信对端信任转发头；优先级 `CF-Connecting-IP` > `X-Real-IP` > `X-Forwarded-For` 自右向左，请确保可信代理覆盖/清洗这些头） |
 | `ALLOWED_DOMAINS` | *(未设置)* | — | 允许代理的目标域名白名单（含子域） |
 | `BLOCKED_DOMAINS` | *(未设置)* | — | 禁止代理的目标域名黑名单 |
 | `BLOCKED_IPS` | *(未设置)* | — | 客户端 IP/CIDR 黑名单 |
@@ -205,13 +209,13 @@ ALLOW_CREDENTIALS=true
 - `GET /_api/stats`：请求统计、限流、并发、缓存占用（真实运行时状态）
 - `GET /_api/performance`：每分钟请求数、平均耗时、错误率、热门目标
 - `GET /_api/version`：版本与 Rust 运行时信息
-- `GET /_api/config`：脱敏配置（`apiKey`/`proxyApiKey`/`logWebhook` 显示为 `***`）
+- `GET /_api/config`：脱敏配置（已设置的 `apiKey`/`proxyApiKey`/`logWebhook` 显示为 `***`，未设置时省略字段）
 - `POST /_api/reload-config`：重读**当前进程环境变量**并原子热重载配置（`GET` 返回 405）
 - `POST /_api/reset-stats`：重置统计（`GET` 返回 405）
 - `POST /_api/clear-cache`：清理响应缓存（`GET` 返回 405）
 
-> ⚠️ 若未设置 `API_KEY`，`/_api/*` 默认对外开放并输出启动警告；生产环境请设置 `API_KEY` 或 `ENABLE_MANAGEMENT_API=false`。
-> 📌 重载只读取当前进程自身的环境变量：外部修改 shell/systemd 环境文件不会自动注入运行中的进程，需重启服务。`SIGHUP` 与 `POST /_api/reload-config` 语义相同。
+> ⚠️ 若未设置 `API_KEY`，`/_api/*` 默认对外开放并输出启动警告（且按旧契约位于限流之前）；生产环境请设置 `API_KEY` 或 `ENABLE_MANAGEMENT_API=false`，并注意不要在浏览器场景暴露无鉴权管理接口（存在 CSRF/信息暴露风险）。
+> 📌 重载只读取当前进程自身的环境变量：外部修改 shell/systemd 环境文件不会自动注入运行中的进程，需重启服务。`SIGHUP` 与 `POST /_api/reload-config` 语义相同；`HOST`/`PORT` 变更不会重新绑定监听端口，需重启服务生效。
 
 ---
 

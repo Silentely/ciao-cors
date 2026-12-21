@@ -1,6 +1,7 @@
 //! 应用状态、请求处理管线与 axum 路由装配。
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -29,7 +30,7 @@ use crate::limits::rate_limiter::RateLimiter;
 use crate::limits::shutdown::{ForcedShutdown, ForcedShutdownSubscription};
 use crate::observability::logging::{Logger, RequestLog};
 use crate::observability::stats::StatsCollector;
-use crate::proxy::body::{BodyReadError, process_request_body};
+use crate::proxy::body::{BodyReadError, process_request_body_with_timeout};
 use crate::proxy::headers::{
     build_proxy_headers, build_target_path, first_query_param, parse_request_url,
 };
@@ -96,6 +97,7 @@ struct LogContext {
     user_agent: Option<String>,
     client_ip: String,
     target_host: String,
+    request_id: String,
     started: Instant,
 }
 
@@ -128,7 +130,7 @@ impl LogContext {
             message,
             Some(&self.request_url),
             Some(&self.client_ip),
-            None,
+            Some(&self.request_id),
         );
     }
 }
@@ -307,7 +309,8 @@ impl AppState {
         let uri = parts.uri;
         let headers = parts.headers;
         let started = Instant::now();
-        let request_url_for_log = uri.to_string();
+        let request_url_for_log = request_log_url(&uri, &headers);
+        let request_id_for_log = next_request_id();
         let method_for_log = method.as_str().to_string();
         let user_agent_for_log = combined_header(&headers, USER_AGENT.as_str());
 
@@ -501,6 +504,7 @@ impl AppState {
             user_agent: user_agent_for_log.clone(),
             client_ip: client_ip.clone(),
             target_host: parsed_target.hostname.clone(),
+            request_id: request_id_for_log.clone(),
             started,
         };
 
@@ -561,13 +565,14 @@ impl AppState {
             return response;
         }
 
-        // 读取并校验请求体（转发前完成；Content-Length 预检 + 流式实时累加 + 全局预算）。
-        let body_data = match process_request_body(
+        // 读取并校验请求体（转发前完成；Content-Length 预检 + 流式实时累加 + 全局预算 + 空闲超时）。
+        let body_data = match process_request_body_with_timeout(
             body,
             &headers,
             &method,
             config.max_body_size,
             &self.body_budget,
+            Duration::from_millis(config.timeout),
         )
         .await
         {
@@ -589,6 +594,16 @@ impl AppState {
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Request body memory budget exceeded",
                     Some(json!({ "retryAfter": 5 })),
+                    origin,
+                );
+            }
+            Err(BodyReadError::TimedOut) => {
+                drop(permit);
+                return error_response(
+                    config,
+                    StatusCode::REQUEST_TIMEOUT,
+                    &BodyReadError::TimedOut.message(),
+                    None,
                     origin,
                 );
             }
@@ -656,8 +671,7 @@ impl AppState {
         let is_streaming = is_streaming_content_type(&upstream_headers);
         let has_set_cookie = upstream_headers.contains_key("set-cookie")
             || upstream_headers.contains_key("set-cookie2");
-        let is_vary_star = combined_header(&upstream_headers, "vary")
-            .is_some_and(|value| value.split(',').any(|part| part.trim() == "*"));
+        let is_vary_star = crate::cache::vary_contains_star(&upstream_headers);
         let should_cache = can_check_cache
             && success
             && !is_no_store
@@ -671,7 +685,6 @@ impl AppState {
                     runtime.cache.clone(),
                     key.clone(),
                     status_code,
-                    status.canonical_reason().unwrap_or("").to_string(),
                     cacheable_response_headers(&upstream_headers),
                     collect_vary_values(&upstream_headers, &headers),
                 )
@@ -800,12 +813,56 @@ fn forced_shutdown_response() -> Response {
     response
 }
 
+/// 还原旧版 `request.url` 的完整形式；缺少 Host 时退回原始 request-target。
+fn request_log_url(uri: &http::Uri, headers: &HeaderMap) -> String {
+    if uri.scheme().is_some() {
+        return uri.to_string();
+    }
+    match combined_header(headers, "host").filter(|host| !host.is_empty()) {
+        Some(host) => format!("http://{host}{uri}"),
+        None => uri.to_string(),
+    }
+}
+
+fn next_request_id() -> String {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    format!(
+        "req-{}-{}-{}",
+        crate::observability::time::unix_millis(),
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AppInitError, AppState, ConfigLoader};
+    use super::{AppInitError, AppState, ConfigLoader, next_request_id, request_log_url};
     use crate::config::load_config_from;
     use crate::security::dns::{DnsResolverPlaceholder, DnsVerifier};
     use std::sync::Arc;
+
+    #[test]
+    fn request_log_url_includes_host_scheme_and_request_id_is_unique() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("host", "proxy.example.com:3000".parse().expect("host"));
+        assert_eq!(
+            request_log_url(
+                &"/https://target.example/x?q=1".parse().expect("uri"),
+                &headers
+            ),
+            "http://proxy.example.com:3000/https://target.example/x?q=1"
+        );
+        assert_eq!(
+            request_log_url(
+                &"http://proxy.example.com/health"
+                    .parse()
+                    .expect("absolute uri"),
+                &headers
+            ),
+            "http://proxy.example.com/health"
+        );
+        assert_ne!(next_request_id(), next_request_id());
+    }
 
     #[test]
     fn client_build_failure_fails_closed_without_default_client_fallback() {

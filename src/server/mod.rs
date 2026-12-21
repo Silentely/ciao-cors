@@ -1,7 +1,7 @@
 //! 监听、信号处理与优雅停机。
 
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 use crate::VERSION;
 use crate::app::{AppState, build_router};
 use crate::config::Config;
+use crate::observability::logging::flush_console;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
@@ -32,6 +33,7 @@ pub enum ServerError {
 }
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 输出与旧版兼容的启动摘要（不含任何 Deno 运行时信息）。
 pub fn print_startup_banner(config: &Config) {
@@ -177,6 +179,8 @@ pub async fn run(state: Arc<AppState>) -> Result<(), ServerError> {
             let runtime = maintenance_state.snapshot();
             runtime.cache.cleanup(runtime.config.cache_ttl);
             runtime.logger.flush_buffer();
+            maintenance_state.rate_limiter.cleanup();
+            maintenance_state.stats.record_hourly();
         }
     });
 
@@ -196,7 +200,7 @@ pub async fn run(state: Arc<AppState>) -> Result<(), ServerError> {
     hup_task.abort();
     maintenance_task.abort();
     signal_task.abort();
-    cleanup_runtime(&state);
+    cleanup_runtime(&state).await;
 
     match result {
         Ok(()) => {
@@ -271,7 +275,7 @@ where
     .with_graceful_shutdown(shutdown)
     .await
     .map_err(ServerError::Io);
-    cleanup_runtime(&state);
+    cleanup_runtime(&state).await;
     match result {
         Ok(()) => {
             println!("🛑 Server stopped gracefully");
@@ -304,7 +308,7 @@ where
     let result =
         serve_with_forced_shutdown(Arc::clone(&state), listener, graceful_rx, force_rx).await;
     control_task.abort();
-    cleanup_runtime(&state);
+    cleanup_runtime(&state).await;
     match result {
         Ok(()) => {
             println!("🛑 Server stopped gracefully");
@@ -324,10 +328,13 @@ async fn bind_listener(config: &Config) -> Result<TcpListener, ServerError> {
         })
 }
 
-fn cleanup_runtime(state: &AppState) {
+async fn cleanup_runtime(state: &AppState) {
     let runtime = state.snapshot();
-    runtime.logger.cleanup();
+    runtime.logger.flush_and_wait(SHUTDOWN_FLUSH_TIMEOUT).await;
+    flush_console(SHUTDOWN_FLUSH_TIMEOUT).await;
     runtime.cache.clear();
+    state.rate_limiter.destroy();
+    state.dns_verifier.clear();
 }
 
 async fn handle_shutdown_signals(
@@ -360,26 +367,45 @@ async fn wait_for_shutdown_signal(terminate: &mut Signal, interrupt: &mut Signal
     }
 }
 
-/// 本地健康检查（供容器 HEALTHCHECK / `ciao-cors healthcheck` 使用，不依赖外部网络）。
-pub fn local_healthcheck() -> bool {
+/// 规范化健康检查探测主机：通配监听映射到回环地址，IPv6 主机同时生成方括号 Host 头。
+fn normalize_healthcheck_host(raw_host: &str) -> (String, String) {
+    let trimmed = raw_host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let probe = match unbracketed {
+        "" | "0.0.0.0" => "127.0.0.1",
+        "::" => "::1",
+        other => other,
+    };
+    let header = if probe.contains(':') {
+        format!("[{probe}]")
+    } else {
+        probe.to_string()
+    };
+    (probe.to_string(), header)
+}
+
+/// 将探测主机解析为所有候选地址（IP 字面量直接使用；主机名按系统解析顺序尝试 IPv4/IPv6）。
+fn healthcheck_targets(probe_host: &str, port: u16) -> Vec<SocketAddr> {
+    if let Ok(ip) = probe_host.parse::<IpAddr>() {
+        return vec![SocketAddr::new(ip, port)];
+    }
+    let Ok(addresses) = (probe_host, port).to_socket_addrs() else {
+        return Vec::new();
+    };
+    let mut targets: Vec<SocketAddr> = addresses.collect();
+    targets.sort_by_key(|address| address.is_ipv6());
+    targets.dedup();
+    targets
+}
+
+fn probe_local_health(target: SocketAddr, host_header: &str, port: u16) -> bool {
     use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpStream};
+    use std::net::TcpStream;
     use std::time::Duration;
 
-    let port = std::env::var("PORT")
-        .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(3000);
-    let host = std::env::var("HEALTHCHECK_HOST").unwrap_or_else(|_| {
-        std::env::var("HOST")
-            .ok()
-            .filter(|value| !matches!(value.as_str(), "0.0.0.0" | "::" | "[::]" | ""))
-            .unwrap_or_else(|| "127.0.0.1".to_string())
-    });
-    let address = host
-        .parse::<IpAddr>()
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-    let target = SocketAddr::new(address, port);
     let Ok(mut stream) = TcpStream::connect_timeout(&target, Duration::from_secs(2)) else {
         return false;
     };
@@ -387,8 +413,10 @@ pub fn local_healthcheck() -> bool {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     if stream
         .write_all(
-            format!("GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
+            format!(
+                "GET /health HTTP/1.1\r\nHost: {host_header}:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
         )
         .is_err()
     {
@@ -399,4 +427,78 @@ pub fn local_healthcheck() -> bool {
         return false;
     }
     response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200")
+}
+
+/// 本地健康检查（供容器 HEALTHCHECK / `ciao-cors healthcheck` 使用，不依赖外部网络）。
+pub fn local_healthcheck() -> bool {
+    let port = std::env::var("PORT")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .and_then(|value| crate::config::parse_port_value(&value))
+        .unwrap_or(3000);
+    let raw_host = std::env::var("HEALTHCHECK_HOST")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var("HOST")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let (probe_host, host_header) = normalize_healthcheck_host(&raw_host);
+    healthcheck_targets(&probe_host, port)
+        .into_iter()
+        .any(|target| probe_local_health(target, &host_header, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{healthcheck_targets, normalize_healthcheck_host};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn healthcheck_host_normalization_maps_wildcards_and_ipv6() {
+        assert_eq!(
+            normalize_healthcheck_host("0.0.0.0"),
+            ("127.0.0.1".to_string(), "127.0.0.1".to_string())
+        );
+        assert_eq!(
+            normalize_healthcheck_host(""),
+            ("127.0.0.1".to_string(), "127.0.0.1".to_string())
+        );
+        assert_eq!(
+            normalize_healthcheck_host("::"),
+            ("::1".to_string(), "[::1]".to_string())
+        );
+        assert_eq!(
+            normalize_healthcheck_host("[::]"),
+            ("::1".to_string(), "[::1]".to_string())
+        );
+        assert_eq!(
+            normalize_healthcheck_host("localhost"),
+            ("localhost".to_string(), "localhost".to_string())
+        );
+        assert_eq!(
+            normalize_healthcheck_host("[::1]"),
+            ("::1".to_string(), "[::1]".to_string())
+        );
+    }
+
+    #[test]
+    fn healthcheck_targets_cover_ipv4_ipv6_and_localhost() {
+        assert_eq!(
+            healthcheck_targets("127.0.0.1", 3000),
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000)]
+        );
+        assert_eq!(
+            healthcheck_targets("::1", 3000),
+            vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3000)]
+        );
+        let targets = healthcheck_targets("localhost", 3000);
+        assert!(
+            targets.iter().any(|target| target.ip().is_loopback()),
+            "localhost must resolve to loopback: {targets:?}"
+        );
+        assert!(targets.iter().all(|target| target.port() == 3000));
+    }
 }

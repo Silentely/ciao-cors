@@ -193,7 +193,7 @@ impl DnsVerifier {
         Self {
             inner: Arc::new(Inner {
                 resolver,
-                cache: Mutex::new(LruCache::new(
+                cache: Mutex::new(LruCache::sparse(
                     NonZeroUsize::new(max_entries.max(1)).expect("non-zero cache capacity"),
                 )),
                 max_entries,

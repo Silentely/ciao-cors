@@ -9,6 +9,5 @@ tests
 *.log
 *.backup
 *.sh
-server_test.ts
 .env
 .env.*

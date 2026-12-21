@@ -180,7 +180,17 @@ impl StatsCollector {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.lock_state().enabled = enabled;
+        let mut state = self.lock_state();
+        if enabled && !state.enabled {
+            state.last_hour_record_ms = unix_millis();
+        }
+        state.enabled = enabled;
+    }
+
+    /// 由维护任务周期调用，保证空闲期间也按小时边界记录统计。
+    pub fn record_hourly(&self) {
+        let mut state = self.lock_state();
+        maybe_record_hourly(&mut state, unix_millis());
     }
 
     pub fn record_request(
@@ -270,10 +280,6 @@ impl StatsCollector {
         }
     }
 
-    pub fn start_time(&self) -> u64 {
-        self.lock_state().start_time
-    }
-
     pub fn reset(&self) {
         let mut state = self.lock_state();
         let now = unix_millis();
@@ -293,10 +299,6 @@ impl StatsCollector {
         state.last_hour_request_count = 0;
         state.start_time = now;
     }
-
-    pub fn destroy(&self) {
-        // 当前实现不持有后台定时器；保留接口以对齐类型化的生命周期管理。
-    }
 }
 
 fn reset_second_buckets(state: &mut State, now_sec: u64) {
@@ -311,20 +313,33 @@ fn reset_second_buckets(state: &mut State, now_sec: u64) {
 }
 
 fn maybe_record_hourly(state: &mut State, now: u64) {
-    if now.saturating_sub(state.last_hour_record_ms) < 3_600_000 {
+    const HOUR_MS: u64 = 3_600_000;
+    if !state.enabled || now.saturating_sub(state.last_hour_record_ms) < HOUR_MS {
         return;
     }
-    let incremental = state
-        .total_requests
-        .saturating_sub(state.last_hour_request_count);
-    state.hourly_stats.push(HourlyStat {
-        timestamp: now,
-        requests: incremental,
-    });
-    state.last_hour_request_count = state.total_requests;
-    state.last_hour_record_ms = now;
-    if state.hourly_stats.len() > 24 {
-        state.hourly_stats.remove(0);
+
+    let mut boundary = state.last_hour_record_ms.saturating_add(HOUR_MS);
+    let mut recorded = 0usize;
+    while now >= boundary && recorded < 24 {
+        let incremental = state
+            .total_requests
+            .saturating_sub(state.last_hour_request_count);
+        state.last_hour_request_count = state.total_requests;
+        state.hourly_stats.push(HourlyStat {
+            timestamp: boundary,
+            requests: incremental,
+        });
+        if state.hourly_stats.len() > 24 {
+            state.hourly_stats.remove(0);
+        }
+        state.last_hour_record_ms = boundary;
+        boundary = boundary.saturating_add(HOUR_MS);
+        recorded += 1;
+    }
+    // 时钟大幅跳跃时最多补记 24 个边界，其余空小时直接快进，避免大循环。
+    if now >= boundary {
+        let elapsed_hours = now.saturating_sub(boundary) / HOUR_MS;
+        state.last_hour_record_ms = boundary.saturating_add(elapsed_hours.saturating_mul(HOUR_MS));
     }
 }
 
@@ -391,6 +406,28 @@ mod tests {
         assert_eq!(stats.failed_requests, 0);
         assert_eq!(stats.average_response_time, 0.0);
         assert!(stats.top_domains.is_empty());
+    }
+
+    #[test]
+    fn hourly_stats_record_on_hour_boundaries_even_when_idle() {
+        use super::maybe_record_hourly;
+        let collector = StatsCollector::new(true);
+        {
+            let mut state = collector.lock_state();
+            state.last_hour_record_ms = 1_000_000;
+            state.total_requests = 5;
+            maybe_record_hourly(&mut state, 1_000_000 + 3_600_000 + 15_000);
+            assert_eq!(state.hourly_stats.len(), 1);
+            assert_eq!(state.hourly_stats[0].timestamp, 1_000_000 + 3_600_000);
+            assert_eq!(state.hourly_stats[0].requests, 5);
+
+            // 随后两个空闲小时仍会按边界记录（每 30s 维护任务会触发）。
+            maybe_record_hourly(&mut state, 1_000_000 + 3 * 3_600_000 + 10_000);
+            assert_eq!(state.hourly_stats.len(), 3);
+            assert_eq!(state.hourly_stats[1].timestamp, 1_000_000 + 2 * 3_600_000);
+            assert_eq!(state.hourly_stats[1].requests, 0);
+            assert_eq!(state.hourly_stats[2].timestamp, 1_000_000 + 3 * 3_600_000);
+        }
     }
 
     #[test]

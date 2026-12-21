@@ -12,7 +12,7 @@ use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{Method, Request, Response, StatusCode};
 use ciao_cors::app::{AppState, ConfigLoader, build_router};
 use ciao_cors::config::{ConfigLoad, load_config_from};
-use ciao_cors::proxy::upstream::build_http_client;
+use ciao_cors::proxy::upstream::{build_http_client, build_http_client_with_resolver};
 use ciao_cors::security::dns::{DnsVerifier, FnDnsResolver};
 use serde_json::Value;
 use tower::ServiceExt;
@@ -208,18 +208,9 @@ impl reqwest::dns::Resolve for FixedLoopbackResolver {
     }
 }
 
-/// 构造测试专用 reqwest 客户端：同样禁用自动重定向/解压，仅连接层解析器改为固定回环。
+/// 构造测试专用 reqwest 客户端：复用生产客户端选项，仅连接层解析器改为固定回环。
 pub fn build_test_http_client(loopback: SocketAddr) -> reqwest::Client {
-    reqwest::Client::builder()
-        .dns_resolver(FixedLoopbackResolver(loopback))
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
-        .http1_only()
-        .build()
+    build_http_client_with_resolver(FixedLoopbackResolver(loopback))
         .expect("build test http client")
 }
 

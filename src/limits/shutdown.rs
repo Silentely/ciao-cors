@@ -44,6 +44,7 @@ impl ForcedShutdown {
         ForcedShutdownSubscription {
             shutdown: Arc::clone(self),
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            registered_waker: Mutex::new(None),
         }
     }
 
@@ -77,6 +78,8 @@ impl ForcedShutdown {
 pub struct ForcedShutdownSubscription {
     shutdown: Arc<ForcedShutdown>,
     id: u64,
+    /// 本订阅最近一次注册的 waker；同一任务重复 poll 时跳过全局表锁。
+    registered_waker: Mutex<Option<Waker>>,
 }
 
 impl ForcedShutdownSubscription {
@@ -85,6 +88,23 @@ impl ForcedShutdownSubscription {
     }
 
     pub fn register(&self, waker: &Waker) {
+        if self.shutdown.is_triggered() {
+            waker.wake_by_ref();
+            return;
+        }
+        {
+            let mut registered = self
+                .registered_waker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if registered
+                .as_ref()
+                .is_some_and(|existing| existing.will_wake(waker))
+            {
+                return;
+            }
+            *registered = Some(waker.clone());
+        }
         self.shutdown.register(self.id, waker);
     }
 }
