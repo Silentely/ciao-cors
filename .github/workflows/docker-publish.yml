@@ -49,12 +49,10 @@ jobs:
         id: verify-version
         run: |
           CARGO_VER=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
-          LOCK_VER=$(awk '
-            /^\[\[package\]\]/ { name=""; version="" }
-            /^name = "ciao-cors"$/ { name="ciao-cors" }
-            /^version = "/ { if (name == "ciao-cors") { gsub(/"/, "", $3); version=$3 } }
-            /^$/ { if (name == "ciao-cors" && version != "") { print version; exit } }
-            END { if (name == "ciao-cors" && version != "") print version }
+          LOCK_VER=$(awk -F'"' '
+            /^\[\[package\]\]/ { is_project = 0 }
+            /^name = "ciao-cors"$/ { is_project = 1 }
+            is_project && /^version = "/ { print $2; exit }
           ' Cargo.lock)
           DOCKER_VER=$(grep -oE '^ARG VERSION=[0-9]+\.[0-9]+\.[0-9]+' Dockerfile | head -1 | cut -d= -f2)
           echo "Cargo.toml version: $CARGO_VER"

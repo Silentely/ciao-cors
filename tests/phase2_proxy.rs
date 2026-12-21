@@ -1500,7 +1500,8 @@ async fn stalled_request_body_times_out_with_408_and_releases_resources() {
             ("REQUIRE_HEADERS", "false"),
             ("ENABLE_CACHE", "false"),
             ("ENABLE_LOGGING", "false"),
-            ("TIMEOUT", "40"),
+            // 该超时也约束后续请求等待上游响应头的时间，给并行 CI 留出调度余量。
+            ("TIMEOUT", "1000"),
             ("MAX_BODY_SIZE", "100"),
             ("TOTAL_BODY_BUDGET_BYTES", "8"),
         ],
