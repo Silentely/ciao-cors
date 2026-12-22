@@ -7,21 +7,19 @@ on:
     paths-ignore:
       - '**.md'
       - 'docs/**'
-      - 'LICENSE*'
   pull_request:
     branches: [main]
     paths-ignore:
       - '**.md'
       - 'docs/**'
-      - 'LICENSE*'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,7 +28,8 @@ env:
 jobs:
   test-and-verify:
     name: Test & Verify Consistency
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
       checks: write
@@ -80,17 +79,6 @@ jobs:
       - name: Run Rust tests (local mock upstream / injected DNS)
         run: cargo test --all-targets --locked
 
-      - name: Build release binary
-        run: cargo build --release --locked --bin ciao-cors
-
-      - name: Verify release binary version and healthcheck command
-        run: |
-          test "$(./target/release/ciao-cors --version)" = "ciao-cors ${{ steps.verify-version.outputs.version }}"
-          if ./target/release/ciao-cors healthcheck; then
-            echo "::error::healthcheck must fail when server is not running"
-            exit 1
-          fi
-
       - name: Test deployment download, checksum, source fallback and rollback
         run: bash deploy_test.sh
 
@@ -105,66 +93,30 @@ jobs:
           command: check bans licenses sources
           arguments: --all-features
 
-      - name: Build container image for verification
-        run: docker build -t ciao-cors:verify --build-arg VERSION=${{ steps.verify-version.outputs.version }} --build-arg GIT_SHA=${{ github.sha }} .
-
-      - name: Smoke test container image
-        run: |
-          set -eu
-          container=$(docker run -d -p 13000:3000 ciao-cors:verify)
-          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
-          ok=0
-          for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:13000/health | grep -q '"status":"healthy"'; then
-              ok=1
-              break
-            fi
-            sleep 1
-          done
-          if [ "$ok" != "1" ]; then
-            docker logs "$container"
-            exit 1
-          fi
-          docker exec "$container" /usr/local/bin/ciao-cors --version
-          docker exec "$container" /usr/local/bin/ciao-cors healthcheck
-          test "$(docker inspect -f '{{.Config.User}}' "$container")" = "10001:10001"
-          docker stop -t 10 "$container" >/dev/null
-          test "$(docker inspect -f '{{.State.ExitCode}}' "$container")" = "0"
-
-  build-and-publish:
-    name: Build & Publish GHCR Images
-    runs-on: ubuntu-latest
-    needs: test-and-verify
+  build-image:
+    name: Build and smoke (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
       - name: Extract Metadata & Normalized Repo
         id: repo-meta
         run: |
           REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           VERSION=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
           echo "image=ghcr.io/$REPO_LOWER" >> "$GITHUB_OUTPUT"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: linux/amd64,linux/arm64
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Docker metadata (multi-arch)
         id: meta
@@ -178,21 +130,140 @@ jobs:
             type=sha,prefix=sha-,format=short
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
 
-      - name: Build and push multi-arch image
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build native platform once
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/${{ matrix.arch }}
+          tags: ${{ github.event_name == 'pull_request' && 'ciao-cors:verify' || '' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          outputs: ${{ github.event_name != 'pull_request' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.repo-meta.outputs.image) || '' }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ steps.repo-meta.outputs.version }}
             GIT_SHA=${{ github.sha }}
             BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=ciao-cors-${{ matrix.arch }}
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,scope=ciao-cors-{0},mode=max', matrix.arch) || '' }}
           provenance: false
+
+      - name: Select exact image to test
+        id: local
+        env:
+          REPOSITORY: ${{ steps.repo-meta.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          image=ciao-cors:verify
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            image="$REPOSITORY@$DIGEST"
+            docker pull "$image"
+          fi
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test container image
+        env:
+          IMAGE: ${{ steps.local.outputs.image }}
+          VERSION: ${{ steps.repo-meta.outputs.version }}
+        run: |
+          set -eu
+          container=$(docker run -d -p 13000:3000 "$IMAGE")
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          ok=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:13000/health | grep -q '"status":"healthy"'; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ok" != "1" ]; then
+            docker logs "$container"
+            exit 1
+          fi
+          test "$(docker exec "$container" /usr/local/bin/ciao-cors --version)" = "ciao-cors $VERSION"
+          docker exec "$container" /usr/local/bin/ciao-cors healthcheck
+          test "$(docker inspect -f '{{.Config.User}}' "$container")" = "10001:10001"
+          docker stop -t 10 "$container" >/dev/null
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$container")" = "0"
+
+      - name: Record verified digest
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p digests
+          printf '%s\n' "$DIGEST" > digests/${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Extract the binary tested in the runtime image
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          IMAGE: ${{ steps.local.outputs.image }}
+        run: |
+          mkdir -p dist
+          container=$(docker create "$IMAGE")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker cp "$container:/usr/local/bin/ciao-cors" "dist/ciao-cors-linux-${{ matrix.arch }}"
+          test "$(./dist/ciao-cors-linux-${{ matrix.arch }} --version)" = "ciao-cors ${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: ciao-cors-linux-${{ matrix.arch }}
+          path: dist/ciao-cors-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  build-and-publish:
+    name: Build & Publish GHCR Images
+    needs: [test-and-verify, build-image]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: ciao-cors-image-promotion
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: docker/setup-buildx-action@v3
+      - name: Extract Metadata & Normalized Repo
+        id: repo-meta
+        run: |
+          REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          VERSION=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          echo "image=ghcr.io/$REPO_LOWER" >> "$GITHUB_OUTPUT"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Docker metadata (multi-arch)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.repo-meta.outputs.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
 
       - name: Docker metadata (dedicated amd64 tag)
         id: meta-amd64
@@ -205,68 +276,54 @@ jobs:
             type=raw,value=${{ steps.repo-meta.outputs.version }}-amd64,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=sha,prefix=sha-,format=short,suffix=-amd64
 
-      - name: Build and push dedicated amd64 image
-        if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v6
+      - uses: docker/login-action@v3
         with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta-amd64.outputs.tags }}
-          labels: ${{ steps.meta-amd64.outputs.labels }}
-          build-args: |
-            VERSION=${{ steps.repo-meta.outputs.version }}
-            GIT_SHA=${{ github.sha }}
-            BUILD_DATE=${{ fromJSON(steps.meta-amd64.outputs.json).labels['org.opencontainers.image.created'] }}
-          cache-from: type=gha
-          provenance: false
-
-  native-release:
-    name: Native Release (${{ matrix.arch }})
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: test-and-verify
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          cache: true
-
-      - name: Build release binary
-        run: cargo build --release --locked --bin ciao-cors
-
-      - name: Package binary
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - name: Publish tested platform manifests and dedicated amd64 tags
+        env:
+          IMAGE: ${{ steps.repo-meta.outputs.image }}
+          MULTI_TAGS: ${{ steps.meta.outputs.tags }}
+          AMD_TAGS: ${{ steps.meta-amd64.outputs.tags }}
         run: |
-          mkdir -p dist
-          cp target/release/ciao-cors "dist/ciao-cors-linux-${{ matrix.arch }}"
-          chmod +x "dist/ciao-cors-linux-${{ matrix.arch }}"
-          test "$(./dist/ciao-cors-linux-${{ matrix.arch }} --version)" = "ciao-cors ${GITHUB_REF_NAME#v}"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ciao-cors-linux-${{ matrix.arch }}
-          path: dist/ciao-cors-linux-${{ matrix.arch }}
-          if-no-files-found: error
+          amd=$(cat digests/amd64)
+          arm=$(cat digests/arm64)
+          [[ "$amd" =~ ^sha256:[0-9a-f]{64}$ && "$arm" =~ ^sha256:[0-9a-f]{64}$ ]]
+          promote() {
+            local targets="$1" tag existing previous
+            shift
+            local -a args=()
+            while IFS= read -r tag; do
+              [[ -n "$tag" ]] || continue
+              if existing=$(docker buildx imagetools inspect "$tag" --format '{{json .Image}}' 2>"$RUNNER_TEMP/inspect-error"); then
+                previous=$(jq -r '(.config // ."linux/amd64".config).Labels["org.opencontainers.image.revision"] // empty' <<< "$existing")
+                if [[ "$previous" =~ ^[0-9a-f]{40}$ && "$previous" != "$GITHUB_SHA" ]] &&
+                   git merge-base --is-ancestor "$GITHUB_SHA" "$previous"; then
+                  continue
+                fi
+              elif ! grep -qiE 'not found|manifest unknown' "$RUNNER_TEMP/inspect-error"; then
+                cat "$RUNNER_TEMP/inspect-error" >&2
+                return 1
+              fi
+              args+=(--tag "$tag")
+            done <<< "$targets"
+            if (( ${#args[@]} )); then
+              docker buildx imagetools create --prefer-index=false "${args[@]}" "$@"
+            fi
+          }
+          promote "$MULTI_TAGS" "$IMAGE@$amd" "$IMAGE@$arm"
+          promote "$AMD_TAGS" "$IMAGE@$amd"
 
   publish-release:
     name: Publish GitHub Release Assets
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: native-release
+    needs: [test-and-verify, build-image]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -274,6 +331,7 @@ jobs:
       - name: Download release binaries
         uses: actions/download-artifact@v4
         with:
+          pattern: ciao-cors-linux-*
           path: dist
           merge-multiple: true
 
